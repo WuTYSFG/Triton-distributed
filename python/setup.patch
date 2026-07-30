@@ -1,0 +1,32 @@
+diff --git a/python/setup.py b/python/setup.py
+index 23779ab..86e91d1 100644
+--- a/python/setup.py
++++ b/python/setup.py
+@@ -1056,6 +1056,18 @@ PYTHON_CLASSIFIERS = [
+ ]
+ CLASSIFIERS = BASE_CLASSIFIERS + PYTHON_CLASSIFIERS
+ 
++import platform
++system = platform.system()
++try:
++    arch = {"x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}[platform.machine()]
++except KeyError:
++    arch = platform.machine()
++if system == "Linux":
++    if arch == "arm64":
++        triton_pkg = "triton==3.2.0"
++    elif arch == 'x64':
++        triton_pkg = "triton==3.5.0"
++
+ setup(
+     name=os.environ.get("TRITON_WHEEL_NAME", "triton_dist"),
+     version="3.4.0" + get_git_version_suffix() + os.environ.get("TRITON_WHEEL_VERSION_SUFFIX", ""),
+@@ -1063,7 +1075,7 @@ setup(
+     author_email="zheng.size@bytedance.com",
+     description="Triton language and compiler extension for distributed deep learning systems",
+     long_description="",
+-    install_requires=["setuptools>=40.8.0", "importlib-metadata; python_version < '3.10'", "packaging"],
++    install_requires=["setuptools>=40.8.0", "importlib-metadata; python_version < '3.10'", "packaging", triton_pkg],
+     packages=get_packages(),
+     entry_points=get_entry_points(),
+     package_data=package_data,
