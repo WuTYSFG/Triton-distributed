@@ -14,9 +14,9 @@ index 23779ab..86e91d1 100644
 +    arch = platform.machine()
 +if system == "Linux":
 +    if arch == "arm64":
-+        triton_pkg = "triton==3.2.0"
-+    elif arch == 'x64':
 +        triton_pkg = "triton==3.5.0"
++    elif arch == 'x64':
++        triton_pkg = "triton==3.2.0"
 +
  setup(
      name=os.environ.get("TRITON_WHEEL_NAME", "triton_dist"),
