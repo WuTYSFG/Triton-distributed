@@ -43,6 +43,9 @@
 
 详细对比见前置文档 §2–§5。
 
+随着 MoE（Mixture-of-Experts）模型成为大模型扩展参数规模的主流架构（GPT-5、Gemini-3 Pro、DeepSeek-V3/V4、Qwen3、Kimi-K2/K3 等），专家并行（EP）带来的 All-to-All 通信开销已成为训练和推理的关键瓶颈。实证数据显示，MoE 层的通信可占整个模型执行时间的 30%–80%。围绕"如何消解这个瓶颈"，行业内涌现了一系列基于cuda的技术互补路线，例如DeepEP、MoonEP、MegaMoE等。昇腾 NPU 在 MoE 通算融合领域基本空白，而 DeepEP/MoonEP/MegaMoE 的方案都基于"PGAS 对称内存 + warp specialization"的设计哲学，ACLSHMEM 已经具备 PGAS 抽象能力——技术上完全可移植。
+当前triton-distributed技术上已适配 NVSHMEM / ROCSHMEM / ACLSHMEM 多后端通信原语，在NVIDIA 上 DeepEP 等价能力，部分指标超过 DeepEP。而Ascend 后端仅有通信原语，对于
+
 ### 1.2 当前生态位
 
 | 硬件 | 现有 EP 通信库 | 现有 MoE 融合 |
