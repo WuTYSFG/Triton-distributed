@@ -43,9 +43,6 @@
 
 详细对比见前置文档 §2–§5。
 
-随着 MoE（Mixture-of-Experts）模型成为大模型扩展参数规模的主流架构（GPT-5、Gemini-3 Pro、DeepSeek-V3/V4、Qwen3、Kimi-K2/K3 等），专家并行（EP）带来的 All-to-All 通信开销已成为训练和推理的关键瓶颈。实证数据显示，MoE 层的通信可占整个模型执行时间的 30%–80%。围绕"如何消解这个瓶颈"，行业内涌现了一系列基于cuda的技术互补路线，例如DeepEP、MoonEP、MegaMoE等。昇腾 NPU 在 MoE 通算融合领域基本空白，而 DeepEP/MoonEP/MegaMoE 的方案都基于"PGAS 对称内存 + warp specialization"的设计哲学，ACLSHMEM 已经具备 PGAS 抽象能力——技术上完全可移植。
-当前triton-distributed技术上已适配 NVSHMEM / ROCSHMEM / ACLSHMEM 多后端通信原语，在NVIDIA 上 DeepEP 等价能力，部分指标超过 DeepEP。而Ascend 后端仅有通信原语，对于
-
 ### 1.2 当前生态位
 
 | 硬件 | 现有 EP 通信库 | 现有 MoE 融合 |
@@ -68,23 +65,240 @@ Triton-distributed 是 ByteDance Seed 开源的分布式 Triton 编译器，已�
 
 ---
 
-## 2. 项目研究目标
+## 2. 项目研究目标（基于能力 Gap 推导）
 
-### 2.1 总目标
+> 本节按"NVIDIA 后端已具备 → Ascend 后端已具备 → Ascend 后端缺失 → 推导研究目标"的逻辑梳理。每个目标都对应**具体的 NVIDIA 已有能力**，可逐项对照移植或新设计。
 
-在昇腾 NPU 上，基于 Triton 语言和 Triton-distributed 编译器框架，**实现 DeepEP / MoonEP / MegaMoE 三类 MoE 通算融合方案的等价能力**，让基于昇腾的 MoE 训练 / 推理达到与 NVIDIA Hopper + DeepEP 同等数量级的性能与可用性。
+### 2.1 能力对照清单
 
-### 2.2 具体目标（按时间盒拆分）
+#### 2.1.1 NVIDIA 后端已具备的（用作目标参照）
 
-| 目标 | 阶段 |
+来源：[python/triton_dist/kernels/nvidia/](file:///d:/code/Triton-distributed/python/triton_dist/kernels/nvidia/) + [python/triton_dist/layers/nvidia/](file:///d:/code/Triton-distributed/python/triton_dist/layers/nvidia/)
+
+**A. 通信层（已有）**
+
+| 算子 | 文件 | 功能 |
+|---|---|---|
+| `all_to_all_single_2d` / `_gemm` | all_to_all_single_*.py | All-to-All 通信 |
+| `allgather` / `_gemm` / `_group_gemm` | allgather*.py | AllGather + 融合 GEMM |
+| `allreduce` / `gemm_allreduce` / `gemm_reduce_scatter` | *.py | Reduce 类通信 + 融合 |
+| `p2p` | p2p.py | 点对点 |
+| `low_latency_all_to_all` / `_v2` | low_latency_*.py | **低延迟 All-to-All（含 FP8）** |
+| `moe_reduce_ar` / `moe_reduce_rs` | moe_reduce_*.py | MoE 专用 reduce |
+| `moe_utils` | moe_utils.py | MoE 工具函数 |
+| `sp_*` / `ulysses_sp_*` | sp_*.py / ulysses_sp_*.py | 序列并行 |
+| `flash_decode` | flash_decode.py | Flash Decoding 融合 |
+
+**B. EP / MoE 算子层（已有）**
+
+| 算子 | 文件 | 功能 |
+|---|---|---|
+| `ep_a2a` | ep_a2a.py | **通用 EP dispatch / combine（inter+intra node）** |
+| `ep_a2a_intra_node` | ep_a2a_intra_node.py | **节点内 EP dispatch / combine** |
+| `ep_all2all_fused` | ep_all2all_fused.py | **Fused megakernel（dispatch+groupgemm、groupgemm+combine）** |
+| `group_gemm` | group_gemm.py | **专家分组 GEMM** |
+| `swiglu` | swiglu.py | **SwiGLU 激活** |
+| `memory_ops` | memory_ops.py | buffer 拷贝 / 填充 |
+| `common_ops` | common_ops.py | barrier_all、signal 等 |
+
+**C. Layer 高层 API（已有）**
+
+| Layer | 文件 | 功能 |
+|---|---|---|
+| `EpAllToAllLayer` | ep_a2a_layer.py | 非 fused 高级封装 |
+| `EpAll2AllFusedOp` | ep_a2a_fused_layer.py | fused 高级封装 |
+| `EPLowLatencyAllToAllLayer` | ep_ll_a2a_layer.py | low-latency 高级封装 |
+| `EpMoE` | ep_moe.py | **完整 MoE 层** |
+| `GEMMAllReduceLayer` | gemm_allreduce_layer.py | GEMM+AllReduce 封装 |
+| `LowLatencyAllGatherLayer` | low_latency_allgather_layer.py | 低延迟 AG 封装 |
+| `PPBlock` | pp_block.py | 流水线并行 |
+| `SPFlashDecodeLayer` / `UlyssesSPA2ALayer` | sp_* | 序列并行 |
+
+#### 2.1.2 Ascend 后端已具备的（用作起点）
+
+来源：[python/triton_dist/language/extra/ascend/](file:///d:/code/Triton-distributed/python/triton_dist/language/extra/ascend/) + [python/triton_dist/test/ascend/](file:///d:/code/Triton-distributed/python/triton_dist/test/ascend/) + [3rdparty/shmem/](file:///d:/code/Triton-distributed/3rdparty/shmem/)
+
+| 已有能力 | 文件 / 内容 |
 |---|---|
-| **G1**：在昇腾上复现 DeepEP 的 normal-mode dispatch/combine（高吞吐） | P0 |
-| **G2**：在昇腾上复现 DeepEP 的 low-latency dispatch/combine（含在线 FP8） | P0 |
-| **G3**：在昇腾上实现 DeepEP 的 IBGDA / 跨节点 RDMA 异步路径 | P1 |
-| **G4**：在昇腾上实现 MoonEP 的动态冗余专家 + 在线 planner kernel | P2 |
-| **G5**：在昇腾上实现 MoE block fused megakernel（dispatch + Linear1 + SwiGLU + Linear2 + combine 一步完成） | P2 |
-| **G6**：完善 Triton-distributed 在昇腾的编译器基础设施，使上述 kernel 都能以 Triton 语言表达 | 横跨 P0–P2 |
-| **G7**：在真实 MoE 模型（Qwen3-MoE / DeepSeek-V3 小规模）上端到端验证 | P3 |
+| 通信原语 Triton 绑定 | [language/extra/ascend/libaclshmem_device.py](file:///d:/code/Triton-distributed/python/triton_dist/language/extra/ascend/libaclshmem_device.py) |
+| Swizzle 算法（Nz 布局） | [language/extra/ascend/algorithm.py](file:///d:/code/Triton-distributed/python/triton_dist/language/extra/ascend/algorithm.py) |
+| 语言扩展 | [language/extra/ascend/language_extra.py](file:///d:/code/Triton-distributed/python/triton_dist/language/extra/ascend/language_extra.py) |
+| 8 个基础通信测试 | [test/ascend/test_*.py](file:///d:/code/Triton-distributed/python/triton_dist/test/ascend/)（put / get / barrier / signal / symm_at / wait_notify 等） |
+| ACLSHMEM C++ 库（含 device / host API） | [3rdparty/shmem/](file:///d:/code/Triton-distributed/3rdparty/shmem/) 整个仓库 |
+| 2 个 CCE 参考实现（dispatch classic / doubleplane） | [3rdparty/shmem/examples/dispatch/](file:///d:/code/Triton-distributed/3rdparty/shmem/examples/dispatch/) |
+| 2 个 CCE 参考实现（combine classic / doubleplane） | [3rdparty/shmem/examples/combine/](file:///d:/code/Triton-distributed/3rdparty/shmem/examples/combine/) |
+| Megakernel 框架（理论上可复用） | [mega_triton_kernel/](file:///d:/code/Triton-distributed/python/triton_dist/mega_triton_kernel/)（Ascend 端未验证） |
+
+#### 2.1.3 Ascend 后端完全缺失的（用作研究目标）
+
+**❌ EP / MoE 算子层（0 / 7 缺失）**
+
+| 缺失算子 | 对应 NVIDIA 文件 |
+|---|---|
+| 节点内 dispatch / combine | ep_a2a_intra_node.py |
+| 通用 dispatch / combine（含 inter-node） | ep_a2a.py |
+| Fused megakernel（dispatch+groupgemm、groupgemm+combine） | ep_all2all_fused.py |
+| Low-latency dispatch / combine（含 FP8） | low_latency_all_to_all.py + _v2.py |
+| 专家分组 GEMM | group_gemm.py |
+| SwiGLU | swiglu.py |
+| MoE 工具 | moe_utils.py |
+
+**❌ EP / MoE Layer 层（0 / 4 缺失）**
+
+| 缺失 Layer | 对应 NVIDIA 文件 |
+|---|---|
+| `EpAllToAllLayer` | ep_a2a_layer.py |
+| `EpAll2AllFusedOp` | ep_a2a_fused_layer.py |
+| `EPLowLatencyAllToAllLayer` | ep_ll_a2a_layer.py |
+| `EpMoE` | ep_moe.py |
+
+**⚠️ MoonEP 特有功能（NVIDIA 也没有，是新设计）**
+
+| 缺失 | 影响 |
+|---|---|
+| 动态冗余专家 prefetch kernel | MoonEP 核心机制 |
+| 在线 planner kernel | MoonEP 核心机制 |
+| Perfect S×K 均衡的 dispatch | MoonEP 输出保证 |
+| 反向梯度 reduce 回 home rank | MoonEP 训练必需 |
+
+**⚠️ MegaMoE 特有功能（NVIDIA 也没有，是新设计）**
+
+| 缺失 | 影响 |
+|---|---|
+| 单 mega-kernel（dispatch + Linear1 + SwiGLU + Linear2 + combine） | 极致融合 |
+
+### 2.2 研究目标（10 组 × 40 个子目标）
+
+#### G1：通信原语补全（P0，2 周）
+
+把 `libaclshmem_device.py` 补齐到与 NVIDIA `libnvshmem_device.py` 同等能力。
+
+| 子目标 | 现状 | 目标 |
+|---|---|---|
+| G1.1 warp / block 粒度的 putmem / getmem 变体 | ❌ | ✅ 完整覆盖 |
+| G1.2 putmem_signal 的 block / warp 变体 | ⚠️ 部分 | ✅ 完整覆盖 |
+| G1.3 FP8 dtype 的 RMA 支持 | ❌ | ✅ fp8e4nv / fp8e4b15 |
+| G1.4 quiet / fence 的 Triton 绑定 | ⚠️ 部分 | ✅ 完整 |
+| G1.5 barrier_all_block / barrier_all_warp 变体 | ❌ | ✅ |
+
+#### G2：EP 基础算子（P0，4 周）
+
+把 NVIDIA `kernels/nvidia/ep_a2a.py` 和 `ep_a2a_intra_node.py` 用 Triton 在 Ascend 上复刻。
+
+| 子目标 | 对应 NVIDIA 实现 |
+|---|---|
+| G2.1 节点内 dispatch（putmem_warp + signal_op） | ep_a2a_intra_node.py |
+| G2.2 节点内 combine（getmem_warp + topk_reduce） | ep_a2a_intra_node.py |
+| G2.3 跨节点 dispatch（分层 buffer：inter-node + intra-node） | ep_a2a.py |
+| G2.4 跨节点 combine | ep_a2a.py |
+| G2.5 token sort / bincount 等预处理 | ep_a2a.py |
+| G2.6 token-saving / skipped token 优化 | ep_a2a_intra_node.py |
+
+#### G3：Low-Latency 模式（P0，3 周）
+
+把 NVIDIA `low_latency_all_to_all.py` 和 `_v2.py` 移植到 Ascend。
+
+| 子目标 | 对应 NVIDIA 实现 |
+|---|---|
+| G3.1 single-kernel dispatch + 在线 FP8 量化 | low_latency_all_to_all.py |
+| G3.2 双 buffer + cyclic signal V2 | low_latency_all_to_all_v2.py |
+| G3.3 low-latency combine + topk reduce | low_latency_all_to_all.py |
+| G3.4 与 PyTorch CUDA Graph 兼容 | low_latency_all_to_all_v2.py |
+
+#### G4：Fused Megakernel（P1，4 周）
+
+把 NVIDIA `ep_all2all_fused.py`（单 kernel 内完成 dispatch+groupgemm 和 groupgemm+combine）移植到 Ascend。
+
+| 子目标 | 对应 NVIDIA 实现 |
+|---|---|
+| G4.1 `mega_kernel_dispatch_token_moe_grouped_gemm` | ep_all2all_fused.py |
+| G4.2 `mega_kernel_moe_grouped_gemm_combine_token` | ep_all2all_fused.py |
+| G4.3 task counter + work-stealing 调度 | ep_all2all_fused.py |
+| G4.4 token saving / sorting 在 megakernel 内的实现 | ep_all2all_fused.py |
+
+#### G5：专家计算算子（P0，3 周）
+
+把 NVIDIA `group_gemm.py` 和 `swiglu.py` 移植到 Ascend。
+
+| 子目标 | 对应 NVIDIA 实现 |
+|---|---|
+| G5.1 分组 GEMM（含 FP8 输入 + BF16 输出） | group_gemm.py |
+| G5.2 SwiGLU 激活 | swiglu.py |
+| G5.3 MoE utils（scatter index、token permute 等） | moe_utils.py |
+
+#### G6：Layer 高层 API（P1，2 周）
+
+把 NVIDIA Layer 完整移植到 Ascend（保证 API 同名同形）。
+
+| 子目标 | 对应 NVIDIA 实现 |
+|---|---|
+| G6.1 `EpAllToAllLayer` | ep_a2a_layer.py |
+| G6.2 `EpAll2AllFusedOp` | ep_a2a_fused_layer.py |
+| G6.3 `EPLowLatencyAllToAllLayer` | ep_ll_a2a_layer.py |
+| G6.4 `EpMoE` | ep_moe.py |
+
+#### G7：MoonEP 风格扩展（P2，6 周）
+
+NVIDIA 没有，是新设计；在 Ascend 上**首次实现**。
+
+| 子目标 | 对应 MoonEP 能力 |
+|---|---|
+| G7.1 动态冗余专家 prefetch kernel | MoonEP 核心 |
+| G7.2 在线 planner kernel（CUTLASS CuTe DSL 替代方案用 Triton 实现） | MoonEP 核心 |
+| G7.3 Perfect S×K 均衡 dispatch | MoonEP 输出 |
+| G7.4 反向梯度 reduce 回 home rank | MoonEP 训练 |
+| G7.5 `EpMoERedundant` Layer | 新增 |
+
+#### G8：MegaMoE 风格扩展（P2，6 周）
+
+NVIDIA 没有，是新设计；在 Ascend 上**首次实现**。
+
+| 子目标 | 对应 MegaMoE 能力 |
+|---|---|
+| G8.1 单 mega-kernel（dispatch + Linear1 + SwiGLU + Linear2 + combine） | MegaMoE 极致融合 |
+| G8.2 warp specialization + task graph | MegaMoE 核心 |
+| G8.3 Symmetric memory weight layout | MegaMoE 内存契约 |
+| G8.4 `EpMoEFused` Layer | 新增 |
+
+#### G9：端到端验证（P3，2 周）
+
+| 子目标 | 验证内容 |
+|---|---|
+| G9.1 Qwen3-MoE-30B-A3B 推理 | 与 PyTorch+HF reference 对齐 |
+| G9.2 DeepSeek-V3-Lite 推理 | 同上 |
+| G9.3 与 NVIDIA + DeepEP 性能 benchmark 对比 | 性能报告 |
+
+#### G10：编译器基础设施（贯穿 P0–P2）
+
+| 子目标 | 优先级 | 内容 |
+|---|---|---|
+| G10.1 Triton-Ascend FP8 dtype 支持 | P0 blocking | G3、G7、G8 都依赖 |
+| G10.2 warp / block ACLSHMEM 在 Triton 上的等价支持 | P0 | G1.1 配套 |
+| G10.3 megakernel codegen 在 Ascend 上的等价性验证 | P1 | G4、G8 依赖 |
+| G10.4 tile-centric 高层语义（dl.notify / wait / symm_at）的 Ascend 适配 | P2 | 整体 |
+| G10.5 AOT 编译对 Ascend 的支持 | P3 可选 | 性能 |
+
+### 2.3 目标分组与里程碑
+
+| 阶段 | 目标 | 累计耗时 |
+|---|---|---|
+| **P0（Month 1–2）** | G1 + G2 + G3 + G5 + G10.1 / G10.2 | 14 周 |
+| **P1（Month 3–4）** | G4 + G6 + G10.3 | + 6 周 = 20 周 |
+| **P2（Month 5–7）** | G7 + G8 + G10.4 | + 12 周 = 32 周 |
+| **P3（Month 8）** | G9 + G10.5 | + 2 周 = 34 周 |
+
+### 2.4 阶段验收能力对照
+
+| 能力 | P0 末 | P1 末 | P2 末 | P3 末 |
+|---|---|---|---|---|
+| 节点内 dispatch / combine | ✅ | ✅ | ✅ | ✅ |
+| 跨节点 dispatch / combine | ⚠️ 部分 | ✅ | ✅ | ✅ |
+| Low-latency（含 FP8） | ✅ | ✅ | ✅ | ✅ |
+| Fused megakernel（dispatch+gg、gg+combine） | ❌ | ✅ | ✅ | ✅ |
+| `EpMoE` 完整 Layer | ❌ | ✅ | ✅ | ✅ |
+| MoonEP 动态均衡 | ❌ | ❌ | ✅ | ✅ |
+| MegaMoE 单 mega-kernel | ❌ | ❌ | ✅ | ✅ |
+| 端到端推理 | ❌ | ❌ | ⚠️ | ✅ |
 
 ---
 
