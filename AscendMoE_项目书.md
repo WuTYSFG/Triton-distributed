@@ -1,14 +1,4 @@
-# 项目书：在昇腾 NPU 上基于 Triton 与 Triton-distributed 实现 DeepEP / MoonEP / MegaMoE
-
-> **项目代号**（暂定）：AscendMoE-Fusion
->
-> **所属领域**：MoE 大模型分布式训练 / 推理的"通算融合"基础设施
->
-> **作者**：调研与方案设计文档
->
-> **撰写时间**：2026-08-25
->
-> **前置文档**：[DeepEP_MoonEP_MegaMoE_说明文档.md](file:///d:/code/Triton-distributed/DeepEP_MoonEP_MegaMoE_说明文档.md)
+# 项目书：基于Triton-Distributed的昇腾NPU MoE专家并行通算融合算子技术合作项目
 
 ---
 
@@ -28,6 +18,41 @@
 ---
 
 ## 1. 项目背景与领域进展
+
+### 研究领域
+
+随着 MoE（Mixture-of-Experts）模型成为大模型扩展参数规模的主流架构（GPT-5、Gemini-3 Pro、DeepSeek-V3/V4、Qwen3、Kimi-K2/K3 等），专家并行（EP）带来的 All-to-All 通信开销已成为训练和推理的关键瓶颈。实证数据显示，MoE 层的通信可占整个模型执行时间的 30%–80%。
+
+围绕"如何消解这个瓶颈"，行业内涌现了一系列基于NVIDIA GPU的技术互补路线，例如DeepEP、MoonEP、MegaMoE等。昇腾 NPU 在 MoE 通算融合领域基本空白，而 DeepEP/MoonEP/MegaMoE 的方案都基于"PGAS 对称内存 + warp specialization"的设计哲学，ACLSHMEM 已经具备 PGAS 抽象能力——技术上完全可移植。
+
+当前triton-distributed技术上已适配 NVSHMEM / ROCSHMEM / ACLSHMEM 多后端通信原语，把通信写进 Triton-like kernel，在NVIDIA 后端上具备 DeepEP 等价能力，部分指标甚至超过 DeepEP。然而Ascend 后端目前仅有通信原语，对于EP / MoE算子层、fused megakernel等均未实现，整个kernel到layer层需要从0开始构建起来。
+
+### 合作必要性
+
+现有 Triton-Distributed 在昇腾后端的适配工作多集中于基础通信原语的跑通与内部单点测试，缺少面向复杂 MoE 专家并行（EP）场景的系统级算子实现与标准化融合方案。当前昇腾 NPU 在 MoE 通算融合领域基本处于空白状态，缺乏类似 DeepEP、MoonEP 及 MegaMoE 的成熟技术路线，导致在应对 GPT-5、Qwen3 等下一代超大规模 MoE 模型时，面临通信瓶颈难以消解、生态竞争力不足的严峻挑战。本项目将在现有通信原语基础上，完善从 Kernel 到 Layer 层的完整链路，形成覆盖核心 EP 算子开发、动态负载均衡及通算深度融合的综合算子体系。相比面向单点原语的孤立适配，本项目更加面向 Triton 编译器在昇腾硬件上整体成熟度与工程化能力的建设需求，重点建设高性能 MoE 算子库、可复现的通算融合 Kernel 和持续优化的性能基线。
+基于上述基础，本项目拟围绕“面向昇腾 NPU 的 Triton MoE 通算融合算子库与生态建设”开展攻关，形成“核心算子定义性能边界、高层 API 支撑生态兼容、融合架构驱动效率迭代”的项目成果结构，推动 Triton 昇腾后端从分散的基础原语适配扩展为标准化、可持续、具备行业竞争力的大模型算力底座。
+
+### 关键需求
+1.Triton Distributed Kernel/Layer Ascend后端能力补齐：完成从基础通信原语到复杂 MoE 算子层的完整链路构建
+2.MegaMoE 通算融合算子研发：突破通信与计算分离的传统范式，实现细粒度的指令级融合
+3.MoonEP 动态负载均衡与 Zero-Copy 机制：实现显存零拷贝的数据流转与智能化的专家调度策略
+
+### 合作背景与挑战
+Triton 是 AI 编译器和高性能算子开发的重要编程接口，承担算子表达、编译优化和硬件能力释放等关键功能，是连接上层模型应用、算子开发生态和底层硬件资源的重要支撑。随着 MoE（Mixture-of-Experts）架构成为 GPT-5、Qwen3 等大模型的主流选择，专家并行（EP）带来的 All-to-All 通信开销已成为制约训练与推理效率的关键瓶颈。利用 Triton 实现通信与计算的深度融合（如 DeepEP、MegaMoE），已成为释放底层硬件算力、消解通信瓶颈的技术共识
+现有 Triton 编译器在昇腾（Ascend）后端的适配多集中于基础通信原语的跑通与内部单点测试，已初步具备 PGAS 抽象能力，但缺少面向复杂 MoE 专家并行场景的系统级算子实现与标准化融合方案。当前昇腾 NPU 在 MoE 通算融合领域基本处于空白状态，缺乏类似 DeepEP、MoonEP 的成熟技术路线，导致在应对下一代超大规模 MoE 模型时，面临通信瓶颈难以消解、生态竞争力不足的严峻挑战。本项目将在现有通信原语基础上，完善从 Kernel 到 Layer 层的完整链路，形成覆盖核心 EP 算子开发、动态负载均衡及通算深度融合的综合算子体系。相比面向单点原语的孤立适配，本项目更加面向 Triton 编译器在昇腾硬件上整体成熟度与工程化能力的建设需求，重点建设高性能 MoE 算子库、可复现的通算融合 Kernel 和持续优化的性能基线
+
+### 合作述求
+本项目围绕核心算子开发、通算融合架构与生态适配三个方面，重点开展三方面研究。
+1.基于Triton-Distributed的昇腾架构 MoE 核心算子库构建与性能优化：面向 MoE 模型在昇腾 NPU 上的高效训练与推理需求，基于Triton-Distributed建立覆盖全场景的高性能算子库，补齐Triton Distributed Kernel/Layer Ascend后端能力。针对 MoE 模型中的分发（Dispatch）与合并（Combine）操作，研发高吞吐模式（Normal-Mode）与低延迟模式（Low-Latency Mode）两套核心算子。高吞吐模式面向大规模集群训练，通过优化数据搬运效率，确保千卡/万卡规模下的线性扩展比；低延迟模式面向实时在线服务，利用流水线优化大幅降低端到端通信延迟。算子库需覆盖标准推理与训练场景，并在同等硬件条件下，核心指标对标 NVIDIA 平台 DeepEP 实现，部分场景实现性能超越。
+2.基于通算融合与动态负载均衡的架构创新研究：面向 MoE 模型通信瓶颈消解需求，研究通算深度融合与动态调度机制。在昇腾上实现 MegaMoE 拓展的单 Mega-Kernel 架构，将通信（Dispatch/Combine）与计算（GEMM/Activation）深度融合，最大化计算单元与内存带宽利用率，显著减少 Kernel 启动开销；同时对标 MoonEP 能力，研发动态冗余专家与在线 Planner Kernel 调度策略，实现显存零拷贝（Zero-Copy）的数据流转，解决负载不均导致的长尾延迟问题，形成具备行业领先水平的 MoE 通算融合技术方案。
+3.面向主流框架的高层 API 封装与生态无缝兼容：面向开发者易用性与生态迁移需求，建设高层 Python API 与标准化接口规范。构建 Layer 级接口，补齐Triton Distributed Layer 层 Ascend 后端能力；建立完整的文档体系与测试用例集，支持从 Kernel 到 Layer 层的完整链路验证，形成可复现、可推广的昇腾 MoE 算子生态，推动 Triton 编译器在昇腾后端的工程化落地与持续迭代。
+
+### 研究方法
+本项目以昇腾 NPU 为硬件底座，构建“基础算子能力补齐—通算融合算子创新—运行时系统集成”三层技术架构，三者共同形成从底层算子适配、通算融合优化到 Runtime 运行时调度的全链路闭环。
+基础算子：面向 MoE 架构中的 Dispatch、Combine 及 Grouped GEMM 等核心原语，明确输入输出张量格式与数据类型支持范围；以对标 GPU 版本 80% 性能与 Eager 模式数值精度为验收核心指标，夯实底层算力基础
+融合创新：围绕通信瓶颈消解与动态负载均衡组织关键技术攻关。实现 Dispatch-Compute-Combine 五阶段 Mega-Kernel 融合，消除中间激活 HBM 读写开销；结合 MoonEP 动态冗余专家策略开发在线 Planner，构建支持零拷贝数据流转的通算融合算子库。
+系统集成：基于融合算子构建 Runtime 运行时环境与高层 API 体系，建立与 主流框架的对接机制，实现动态调度策略的即插即用，完成端到端性能评估与工程化落地，确保 MegaMoE 融合算子性能达到业界同等实现 80% 以上
+
 
 ### 1.1 行业趋势
 
@@ -66,6 +91,13 @@ Triton-distributed 是 ByteDance Seed 开源的分布式 Triton 编译器，已�
 ---
 
 ## 2. 项目研究目标（基于能力 Gap 推导）
+
+1)	基于Triton-Distributed的昇腾架构 MoE 核心算子库构建与性能优化：面向 MoE 模型在昇腾 NPU 上的高效训练与推理需求，基于Triton-Distributed建立覆盖全场景的高性能Triton算子库，补齐Triton Distributed Kernel Ascend后端能力。针对 MoE 模型中的分发（Dispatch）与合并（Combine）操作，研发高吞吐模式（Normal-Mode）与低延迟模式（Low-Latency Mode）两套核心算子。高吞吐模式面向大规模集群训练，通过优化数据搬运效率，确保千卡/万卡规模下的线性扩展比；低延迟模式面向实时在线服务，利用流水线优化大幅降低端到端通信延迟。算子库需覆盖标准推理与训练场景，并在同等硬件条件下，核心指标对标 NVIDIA 平台 DeepEP 实现，部分场景实现性能超越。
+
+2)	面向主流框架的高层 API 封装与生态无缝兼容：面向开发者易用性与生态迁移需求，建设高层 Python API 与标准化接口规范。构建 Layer 级接口，补齐Triton Distributed Layer 层 Ascend 后端能力；建立完整的文档体系与测试用例集，支持从 Kernel 到 Layer 层的完整链路验证，形成可复现、可推广的昇腾 MoE 算子生态，推动 Triton 编译器在昇腾后端的工程化落地与持续迭代。
+
+3)	基于通算融合与动态负载均衡的架构创新研究：研究通算深度融合与动态调度机制，在昇腾上实现 MegaMoE 拓展的单 Mega-Kernel 架构，将通信（Dispatch/Combine）与计算（GEMM/Activation）深度融合，最大化计算单元与内存带宽利用率，显著减少 Kernel 启动开销。同时对标覆盖MoonEP能力，研发动态冗余专家与在线 Planner Kernel 调度策略，实现显存零拷贝（Zero-Copy）的数据流转，解决负载不均导致的长尾延迟问题，形成具备行业领先水平的 MoE 通算融合技术方案。
+
 
 > 本节按"NVIDIA 后端已具备 → Ascend 后端已具备 → Ascend 后端缺失 → 推导研究目标"的逻辑梳理。每个目标都对应**具体的 NVIDIA 已有能力**，可逐项对照移植或新设计。
 
@@ -366,6 +398,14 @@ NVIDIA 没有，是新设计；在 Ascend 上**首次实现**。
 
 ## 4. 验收指标
 
+功能验收：
+* 数值正确性：以 Eager 模式实现为基准，对标昇腾算子精度验收标准。在 FP16 精度下，绝对误差与相对误差均需小于 1e-3；在 BF16 精度下，绝对误差与相对误差均需小于 5e-3。
+* 边界与异常处理：测试用例需全面覆盖空张量、极大/极小值溢出、非对齐内存访问等极端边界场景，确保算子在异常输入下的鲁棒性。 
+性能验收：
+* 基础算子性能：Triton Distributed Kernel/Layer 算子需达成同等算力下gpu的 80% 以上。
+* 融合算子性能：基于Triton-Distributed实现的通算融合与动态负载均衡算子，需达成megamoe/moonep同等算子实现的 80%以上。
+
+
 ### 4.1 功能验收
 
 | ID | 指标 | 通过标准 |
@@ -589,6 +629,20 @@ P3（可选）: AOT + auto-tuner
 ---
 
 ## 8. 实施路径与里程碑
+
+1阶段：
+工作描述：1. 开发适配Ascend后端的基础 Layer/Kernel 算子原型：采用 Triton 语言实现通信与计算核心算子，结合昇腾 NPU 硬件特性进行指令级优化，构建覆盖标准推理与训练场景的基础算子库；2. 开展算子功能验证与性能调优：开发单元测试与精度对比脚本，完成算子数值正确性验证与性能基线测试，确保达到 GPU 版本 80% 的性能目标。
+任务描述：本任务聚焦于 MoE 架构中核心的分发与合并通信原语，以及专家计算相关的 GEMM 与激活函数 Kernel。补齐Triton-Distributed上NPU后端的基础 Layer/Kernel
+任务目标：基于triton-distributed框架，补齐DeepEP等价的EP/MoE基础算子栈，并交付高层Layer API（EpAllToAllLayer/EpAll2AllFusedOp等），完成在昇腾NPU上完整的DeepEP的全部功能与等价性能
+交付成果：1.算子层以及Layer层文件(triton_dist/kernels/ascend，triton_dist/layers/ascend 2.框架层拓展(triton_dist/language/extra/ascend) 3.测试与文档
+
+2阶段：
+工作描述：1. 完成通算融合架构与 Runtime 调度机制设计：面向 MoE 模型通信瓶颈消解需求，设计 Mega-Kernel 融合方案与动态负载均衡策略，定义 Runtime 运行时接口、调度流程及显存管理机制；2. 开发 MegaMoE 融合算子与 Runtime 核心模块，结合 MoonEP 动态冗余专家策略开发在线 Planner Kernel，构建支持零拷贝数据流转的 Runtime 运行时；3. 开展端到端集成测试与性能评估，完成融合算子性能对比与负载均衡效果验证。
+任务描述：开展 MegaMoE 通算融合算子与配套 Runtime 运行时的研发。同时，构建支持动态负载均衡的 Runtime 运行时环境，集成 MoonEP 的动态冗余专家与在线 Planner 调度策略，解决专家负载不均导致的长尾延迟问题，实现显存零拷贝的数据流转。
+任务目标：1.MoonEp拓展：实现MoonEP的动态负载均衡+zero copy能力 2.MegaMoE能力：实现高性能的通算融合算子 3.Runtime交付：交付面向MoE大模型的Runtime
+交付成果：1.融合算子库：高性能通算融合的 MegaMoE Kernel 的Triton源码，以及支持动态调度的 Runtime 核心代码 2.测试与文档
+
+
 
 ### 8.1 整体时间线
 
