@@ -286,3 +286,46 @@ def test_wait_notify_set_i64(dist_test):
 @pytest.mark.dist
 def test_wait_notify_set_add_i64(dist_test):
     dist_test(run_test_distributed_set_add_i64, world_size=2)
+
+
+@triton.jit
+def _consume_block_ptr_kernel(
+    data, signal, output, steps, col, STRIDES: tl.constexpr, POSITION: tl.constexpr
+):
+    ptr = tl.make_block_ptr(data, (5, 11), STRIDES, (1, col), (2, 8), (1, 0))
+    if POSITION != "direct":
+        for _ in range(steps):
+            if POSITION == "in_loop":
+                token = dl.wait(signal, 1, "sys", "acquire")
+                ptr = dl.consume_token(ptr, token)
+            ptr = tl.advance(ptr, (1, 0))
+    if POSITION != "in_loop":
+        token = dl.wait(signal, 1, "sys", "acquire")
+        ptr = dl.consume_token(ptr, token)
+    tile = tl.load(ptr, boundary_check=(1,), padding_option="zero")
+    dst = tl.arange(0, 2)[:, None] * 8 + tl.arange(0, 8)[None, :]
+    tl.store(output + dst, tile)
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize(("position", "strides", "col"), [
+    ("direct", (13, 1), 6),
+    ("after_loop", (13, 1), 6),
+    ("after_loop", (0, 0), 0),
+    ("in_loop", (13, 1), 6),
+])
+def test_consume_block_ptr(position, strides, col):
+    data = torch.arange(1, 5 * 13 + 1, dtype=torch.int32)
+    signal = torch.ones(1, dtype=torch.int32, device="npu")
+    output = torch.full((2, 8), -1, dtype=torch.int32, device="npu")
+    kernel = _consume_block_ptr_kernel[(1,)](
+        data.npu(), signal, output, 2, col, strides, position
+    )
+    # The signal is already set; the output alone cannot detect a dropped wait.
+    assert "aclshmem_wait_int32" in kernel.asm["ttadapter"]
+    assert "aclshmem_consume_token_int32_ptr_1d" in kernel.asm["ttadapter"]
+    first_row = 1 if position == "direct" else 3
+    expected = torch.zeros((2, 8), dtype=torch.int32)
+    tile = data.as_strided((5, 11), strides)[first_row:first_row + 2, col:col + 8]
+    expected[:, :tile.shape[1]] = tile
+    assert torch.equal(output.cpu(), expected)

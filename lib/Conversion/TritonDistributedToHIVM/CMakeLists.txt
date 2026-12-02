@@ -7,6 +7,7 @@ add_triton_library(TritonDistributedToHIVM
     TritonDistributedToHIVMConversionPassIncGen
 
     LINK_LIBS PUBLIC
+    TritonControlFlowOpt
     DistributedIR
     BiShengIRHIVMDialect
 )
