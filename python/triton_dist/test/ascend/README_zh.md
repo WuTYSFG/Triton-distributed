@@ -165,7 +165,6 @@ torchrun --nnodes=1 --nproc-per-node=4 --master-addr=127.0.0.1 --master-port=297
 | `alltoallv-gmm-udma.py` | 基于 UDMA 的 AllToAllV 与 GEMM 融合算子 | 固定 300 组 case；FP16/BF16（`--dtype`），topk=1/2/8，每卡专家数=8/40/160；统一索引重排 reference |
 | `alltoallv-gmm.py` | 基于MTE的AllToAll与GEMM 融合算子 | 通过 `TRITON_M/K/N` 配置单个 shape；单独报告首次预热耗时 |
 | `gemm-allreduce-oneshot-notify.py` | 采用 MTE 和 notify/wait 同步机制的 GEMM 与 AllReduce 融合算子 | 单个固定 shape；重置 `C` 和 `signal_mem` |
-| `gemm-allreduce-oneshot.py` | 基于 MTE 的 GEMM 与 one-shot AllReduce 融合算子 | 单个固定 shape；`prepare=C.zero_` |
 | `gemm-allreduce-udma.py` | 基于 UDMA 的 GEMM 与 AllReduce 融合算子 | BF16；从 `allgather-gemm-case.csv` 读取 M/K/N，从 `gemm-allreduce-udma-config.csv` 读取调优配置；根据 shape 选择 one-shot 或 Owner-RSAG |
 | `gemm-reduce-scatter-udma.py` | 基于 UDMA 的 GEMM 与 ReduceScatter 融合算子 | 单个固定 shape；归一化误差校验 |
 | `gemm-reduce-scatter.py` | 基于 MTE 的 GEMM 与 ReduceScatter 融合算子 | 单个固定 shape；`prepare=C.zero_` |
