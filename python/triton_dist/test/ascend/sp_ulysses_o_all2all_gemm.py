@@ -18,6 +18,7 @@ All cases run sequentially within one HCCL and aclshmem session.
 
 import argparse
 import os
+import statistics
 
 import shmem as ash
 import torch
@@ -148,6 +149,8 @@ def run_case(local_sequence_length, total_heads, rank, world_size, local_rank, d
                 rtol=5e-3 if dtype == torch.bfloat16 else 1e-3,
                 atol=5e-3 if dtype == torch.bfloat16 else 1e-3, context=context,
             )
+        if rank == 0 and perf_enabled():
+            return run_golden.prof.mean / run_kernel.prof.mean
     finally:
         torch.npu.synchronize()
         dist.barrier()
@@ -168,16 +171,20 @@ def main():
         rank = dist.get_rank()
         world_size = dist.get_world_size()
         cases = select_cases(make_cases(world_size))
+        qp_count, net_layers = kernel.configure_qps()
         init_aclshmem(rank, world_size, SHMEM_BYTES, ash.OpEngineType.UDMA)
         shmem_initialized = True
         dist.barrier()
         torch.manual_seed(42 + rank)
         if rank == 0:
+            layers_str = ",".join(net_layers) if net_layers else "auto"
             print(
                 f"[CONFIG] ranks={world_size} mode={options.mode} "
-                f"case={options.case} dtype={args.dtype} selected={len(cases)}",
+                f"case={options.case} dtype={args.dtype} selected={len(cases)} "
+                f"qp_num={qp_count} net_layers={layers_str}",
                 flush=True,
             )
+        speedups = []
         for index, (sequence_length, total_heads) in enumerate(cases, start=1):
             if rank == 0:
                 print(
@@ -185,12 +192,24 @@ def main():
                     f"H_total={total_heads}",
                     flush=True,
                 )
-            run_case(sequence_length, total_heads, rank, world_size, local_rank, dtype)
+            speedup = run_case(sequence_length, total_heads, rank, world_size, local_rank, dtype)
+            if speedup is not None:
+                speedups.append(speedup)
         if rank == 0:
             print(
                 f"[DONE] Completed {len(cases)} cases in {options.mode} mode.",
                 flush=True,
             )
+            if speedups:
+                print(
+                    f"[AVERAGE] ranks={world_size} dtype={args.dtype} case={options.case} "
+                    f"shapes={len(speedups)} mean_speedup={statistics.mean(speedups):.4f} "
+                    f"geomean_speedup={statistics.geometric_mean(speedups):.4f} "
+                    "(golden_ms/kernel_ms, equal weight per shape)",
+                    flush=True,
+                )
+            else:
+                print("[AVERAGE] mean_speedup=N/A geomean_speedup=N/A (no timed samples)", flush=True)
     finally:
         try:
             if shmem_initialized:

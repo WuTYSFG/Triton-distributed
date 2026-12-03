@@ -268,7 +268,7 @@ def _grouped_matmul_scatter_kernel(
         # once; that is the form the project matrix measures as usable inside a
         # MIX kernel that contains tl.dot, and it keeps the round at one launch.
         libshmem_device.quiet()
-        libshmem_device.barrier_all()
+        libshmem_device.barrier_all_vec()
 
 
 @triton.jit
