@@ -78,7 +78,7 @@ BLOCK_K = 128
 STAGE_M_TILES_PER_RANK = 4
 
 BUFFER_COUNT = 2
-SIGNAL_STRIDE = 8  # int64 elements (64 bytes) per signal slot
+SIGNAL_STRIDE_I64 = 8  # int64 elements (64 bytes) per signal slot
 
 ELEMENT_BYTES = tl.constexpr(2)
 
@@ -604,7 +604,7 @@ def _signal_words(rank_size, core_count):
     # [1 + (2*BUFFER_COUNT+1)*R .. +BUFFER_COUNT*core_count]: local AIC done flags.
     return (
         1 + (2 * BUFFER_COUNT + 1) * rank_size + BUFFER_COUNT * core_count
-    ) * SIGNAL_STRIDE
+    ) * SIGNAL_STRIDE_I64
 
 
 def _pipeline_layout(local_sequence_length, local_chunk, rank_size, pipe_m):
@@ -775,7 +775,7 @@ class SpUlyssesOAll2AllGemmKernel:
             BUFFER_ELEMS=buffer_elems,
             NUM_STAGES=stage_count,
             NUM_BUFFERS=BUFFER_COUNT,
-            SIGNAL_STRIDE=SIGNAL_STRIDE,
+            SIGNAL_STRIDE=SIGNAL_STRIDE_I64,
             BLOCK_SIZE_M=BLOCK_M,
             BLOCK_SIZE_N=BLOCK_N,
             BLOCK_SIZE_K=block_k,
