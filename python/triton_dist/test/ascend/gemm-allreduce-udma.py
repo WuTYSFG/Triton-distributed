@@ -233,23 +233,33 @@ def run_test_case(M, K, N, pe, world_size, local_pe, ncore, tuned_configs):
     dtype = torch.bfloat16
     config = adjust_configuration(M, K, N, ncore, tuned_configs)
     block_m, block_n, block_k, reduce_m, reduce_n, pvalue = config
-    peer_mem_size = tut.peer_memory_size(M, K, N, world_size, ncore, config)
+    peer_elements = tut.peer_memory_size(M, K, N, world_size, ncore, config)
+    signal_elements = tut.signal_region_size(M, N, ncore, world_size, config)
     peer_mem = None
+    signal_mem = None
     try:
         peer_mem = ash.aclshmem_create_tensor(
-            [peer_mem_size], dtype=dtype, device_id=local_pe
+            [peer_elements], dtype=dtype, device_id=local_pe
+        )
+        signal_mem = ash.aclshmem_create_tensor(
+            [signal_elements], dtype=tut.SIGNAL_DTYPE, device_id=local_pe
         )
         A_cpu, B_cpu = tut.generate_matrices_for_rank(pe, M, N, K, dtype)
         A_rank, B_rank = A_cpu.npu(), B_cpu.npu()
         C = torch.zeros([M, N], dtype=dtype).npu()
 
-        @prof(label="gemm_allreduce_udma")
+        def reset_kernel_state():
+            C.zero_()
+            signal_mem.zero_()
+
+        @prof(label="gemm_allreduce_udma", prepare=reset_kernel_state)
         def run_kernel():
             tut.gemm_allreduce(
                 A_rank,
                 B_rank,
                 C,
                 peer_mem,
+                signal_mem,
                 pe,
                 world_size,
                 pvalue,
@@ -276,6 +286,8 @@ def run_test_case(M, K, N, pe, world_size, local_pe, ncore, tuned_configs):
     finally:
         if peer_mem is not None:
             ash.aclshmem_free_tensor(peer_mem)
+        if signal_mem is not None:
+            ash.aclshmem_free_tensor(signal_mem)
 
 
 def main():
@@ -294,13 +306,17 @@ def main():
             flush=True,
         )
 
-    # The bf16 peer arena is the only symmetric allocation; size the heap for
-    # the worst (case, tuned config) pair the sweep runs.
+    # Size the heap for the worst (case, tuned config) pair the sweep runs:
+    # the peer arena plus the signal region.
     max_required = 0
     for M, K, N in selected_cases:
         config = adjust_configuration(M, K, N, ncore, tuned_configs)
         required = tut.peer_memory_size(M, K, N, world_size, ncore, config) * 2
-        max_required = max(max_required, required)
+        signal_required = (
+            tut.signal_region_size(M, N, ncore, world_size, config)
+            * tut.SIGNAL_ELEMENT_BYTES
+        )
+        max_required = max(max_required, required + signal_required)
     tut.shmem_init(pe, world_size, tut._ash_pool_bytes(max_required))
     try:
         for M, K, N in selected_cases:
