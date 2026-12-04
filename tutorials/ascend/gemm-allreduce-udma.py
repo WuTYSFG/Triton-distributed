@@ -5,6 +5,8 @@
 This tutorial provides the kernels and a single fixed-shape correctness
 example. NPU event timing is provided by the matching script under
 python/triton_dist/test/ascend/ through the shared prof.py helper.
+
+use intra-rank signal to sync GEMM workers -> UDMA senders
 """
 
 import math
@@ -17,6 +19,7 @@ import triton
 import triton.language as tl
 from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id
+import triton_dist.language as dl
 from triton_dist.language.extra import libshmem_device
 from triton_dist.language.extra.ascend.algorithm import (
     gemm_swizzle2d_Nz,
@@ -42,8 +45,20 @@ def _ash_pool_bytes(required: int) -> int:
         )
     return pool_bytes
 
+
 MAX_UDMA_PUT_BYTES = 256 * 1024 * 1024
 BITWISE_COMPARE_CHUNK_BYTES = 64 * 1024 * 1024
+
+# this kernel only supports bfloat16 dtype
+DATA_DTYPE = torch.bfloat16
+DATA_ELEMENT_BYTES = 2
+
+# signal slots are int32
+# SIGNAL_STRIDE keeps each slot on its own 64-byte cache line.
+SIGNAL_DTYPE = torch.int32
+SIGNAL_ELEMENT_BYTES = torch.iinfo(SIGNAL_DTYPE).bits // 8
+SIGNAL_STRIDE = 64 // SIGNAL_ELEMENT_BYTES
+
 HYBRID_RSAG_MAX_K = 4096
 HYBRID_RSAG_MIN_OUTPUT_BYTES = 2 * 1024 * 1024
 # ANSI color codes
@@ -66,7 +81,7 @@ CPU_REFERENCE_ROW_CHUNK = 64
 
 def use_owner_rsag(M, K, N):
     """Select the collective without shape-specific exceptions."""
-    output_bytes = M * N * 2
+    output_bytes = M * N * DATA_ELEMENT_BYTES
     return K <= HYBRID_RSAG_MAX_K and output_bytes >= HYBRID_RSAG_MIN_OUTPUT_BYTES
 
 
@@ -81,6 +96,7 @@ def kernel_gemm_allreduce_oneshot(
     b_ptr,
     c_ptr,
     peer_mem_ptr,
+    signal_ptr,
     # Distributed parameters
     rank,
     rank_size,
@@ -104,6 +120,7 @@ def kernel_gemm_allreduce_oneshot(
     BLOCK_SIZE_K: tl.constexpr,
     REDUCE_BLOCK_SIZE_M: tl.constexpr,
     REDUCE_BLOCK_SIZE_N: tl.constexpr,
+    SIGNAL_SLOT_STRIDE: tl.constexpr,
 ):
     """Kernel for computing the matmul C = A x B.
     A has shape (M, K), B has shape (K, N) and C has shape (M, N)
@@ -119,6 +136,10 @@ def kernel_gemm_allreduce_oneshot(
     # Promote packed-buffer address arithmetic before multiplying by rank or tile size.
     total_loops_i64 = total_loops.to(tl.int64)
     num_loops_comm = tl.cdiv(total_loops, loop_num_per_comm)
+    reduce_split_m = BLOCK_SIZE_M // REDUCE_BLOCK_SIZE_M
+    reduce_split_n = BLOCK_SIZE_N // REDUCE_BLOCK_SIZE_N
+    reduce_parts_per_tile = reduce_split_m * reduce_split_n
+    arrival_slot_base = num_loops_comm * loop_num_per_comm * SIGNAL_SLOT_STRIDE
     for global_id in range(num_loops_comm):
         actual_loop_num_per_comm = loop_num_per_comm
         output_block_id_offset = global_id * loop_num_per_comm
@@ -167,18 +188,35 @@ def kernel_gemm_allreduce_oneshot(
                 + offs_peer_mem_n[None, :]
             )
             tl.store(peer_mem_ptrs, c)
-        libshmem_device.barrier_all()
+            libshmem_device.quiet_lowlevel(
+                transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+            )
+            dl.notify(
+                signal_ptr
+                + (global_id * loop_num_per_comm + block_id) * SIGNAL_SLOT_STRIDE,
+                rank,
+                sig_op="set",
+                comm_scope="intra_node",
+            )
         if subblock_idx == 1 and pid < rank_size:
+            token = dl.wait(
+                signal_ptr + global_id * loop_num_per_comm * SIGNAL_SLOT_STRIDE,
+                actual_loop_num_per_comm,
+                "sys",
+                "acquire",
+                waitValue=1,
+            )
+            put_src_ptr = dl.consume_token(peer_mem_ptr, token)
             for target_rank in range(pid, rank_size, ncore):
                 if target_rank != rank:
                     libshmem_device.putmem(
                         # dst: symmetric memory of target_rank, slot from rank
-                        peer_mem_ptr
+                        put_src_ptr
                         + (rank * total_loops_i64 + output_block_id_offset)
                         * BLOCK_SIZE_M
                         * BLOCK_SIZE_N,
                         # src: entire data segment of target_rank in local A
-                        peer_mem_ptr
+                        put_src_ptr
                         + (rank * total_loops_i64 + output_block_id_offset)
                         * BLOCK_SIZE_M
                         * BLOCK_SIZE_N,
@@ -189,7 +227,26 @@ def kernel_gemm_allreduce_oneshot(
                         # pe: the target rank of putmem
                         target_rank,
                     )
-    libshmem_device.barrier_all()
+                    # remote udma putmem tiles ready
+                    dl.notify(
+                        signal_ptr
+                        + arrival_slot_base
+                        + (global_id * rank_size + rank) * SIGNAL_SLOT_STRIDE,
+                        target_rank,
+                        sig_op="set",
+                    )
+                else:
+                    # loopback: local copy tile ready
+                    # NOTE: we assume that comm_scope="intra_node" will take effect, otherwise
+                    # this notify can be merged into above to reduce duplicate code.
+                    dl.notify(
+                        signal_ptr
+                        + arrival_slot_base
+                        + (global_id * rank_size + rank) * SIGNAL_SLOT_STRIDE,
+                        rank,
+                        sig_op="set",
+                        comm_scope="intra_node",
+                    )
     for global_id in range(num_loops_comm):
         actual_loop_num_per_comm = loop_num_per_comm
         output_block_id_offset = global_id * loop_num_per_comm
@@ -200,12 +257,16 @@ def kernel_gemm_allreduce_oneshot(
         local_pid = pid
         if subblock_idx == 1:
             local_pid = ncore + pid
+        token = dl.wait(
+            signal_ptr + arrival_slot_base + global_id * rank_size * SIGNAL_SLOT_STRIDE,
+            rank_size,
+            "sys",
+            "acquire",
+            waitValue=1,
+        )
+        ready_ptr = dl.consume_token(peer_mem_ptr, token)
         # Both vector subblocks provide a total of 2 * ncore reduction workers.
         # Each worker owns an output tile and stores it after summing all ranks.
-        # Reduction starts after the final communication barrier above.
-        reduce_split_m = BLOCK_SIZE_M // REDUCE_BLOCK_SIZE_M
-        reduce_split_n = BLOCK_SIZE_N // REDUCE_BLOCK_SIZE_N
-        reduce_parts_per_tile = reduce_split_m * reduce_split_n
         reduce_work_items = actual_loop_num_per_comm * reduce_parts_per_tile
         for reduce_idx in range(local_pid, reduce_work_items, total_core):
             block_id = reduce_idx // reduce_parts_per_tile
@@ -247,7 +308,7 @@ def kernel_gemm_allreduce_oneshot(
                     * BLOCK_SIZE_M
                 )
                 comm_offs_n = reduce_n_offset + tl.arange(0, REDUCE_BLOCK_SIZE_N)
-                local_ptrs = peer_mem_ptr + (
+                local_ptrs = ready_ptr + (
                     comm_offs_m[:, None] * BLOCK_SIZE_N + comm_offs_n[None, :]
                 )
                 # Packed tiles include padding; only output stores need a mask.
@@ -269,6 +330,7 @@ def kernel_gemm_allreduce_owner_rsag(
     b_ptr,
     c_ptr,
     peer_mem_ptr,
+    signal_ptr,
     # Distributed parameters
     rank,
     rank_size,
@@ -292,6 +354,7 @@ def kernel_gemm_allreduce_owner_rsag(
     BLOCK_SIZE_K: tl.constexpr,
     REDUCE_BLOCK_SIZE_M: tl.constexpr,
     REDUCE_BLOCK_SIZE_N: tl.constexpr,
+    SIGNAL_SLOT_STRIDE: tl.constexpr,
 ):
     """Kernel for computing the matmul C = A x B.
     A has shape (M, K), B has shape (K, N) and C has shape (M, N)
@@ -307,6 +370,20 @@ def kernel_gemm_allreduce_owner_rsag(
     # Promote packed-buffer address arithmetic before multiplying by rank or tile size.
     total_loops_i64 = total_loops.to(tl.int64)
     num_loops_comm = tl.cdiv(total_loops, loop_num_per_comm)
+    reduce_split_m = BLOCK_SIZE_M // REDUCE_BLOCK_SIZE_M
+    reduce_split_n = BLOCK_SIZE_N // REDUCE_BLOCK_SIZE_N
+    reduce_parts_per_tile = reduce_split_m * reduce_split_n
+    gemm_slot_count = num_loops_comm * loop_num_per_comm
+    scatter_ready_slot_base = gemm_slot_count * SIGNAL_SLOT_STRIDE
+    reduce_done_slot_base = (
+        gemm_slot_count + num_loops_comm * rank_size
+    ) * SIGNAL_SLOT_STRIDE
+    gather_ready_slot_base = (
+        gemm_slot_count
+        + num_loops_comm * rank_size
+        + gemm_slot_count * reduce_parts_per_tile
+    ) * SIGNAL_SLOT_STRIDE
+    reduce_done_slots_per_batch = loop_num_per_comm * reduce_parts_per_tile
     for global_id in range(num_loops_comm):
         actual_loop_num_per_comm = loop_num_per_comm
         output_block_id_offset = global_id * loop_num_per_comm
@@ -355,14 +432,31 @@ def kernel_gemm_allreduce_owner_rsag(
                 + offs_peer_mem_n[None, :]
             )
             tl.store(peer_mem_ptrs, c)
-        libshmem_device.barrier_all()
+            libshmem_device.quiet_lowlevel(
+                transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+            )
+            dl.notify(
+                signal_ptr
+                + (global_id * loop_num_per_comm + block_id) * SIGNAL_SLOT_STRIDE,
+                rank,
+                sig_op="set",
+                comm_scope="intra_node",
+            )
 
         # Reduce-Scatter transport.  Split this batch into rank_size contiguous
         # tile ranges.  The source sends range r only to owner rank r, instead
         # of replicating the entire batch to every peer.  The strided
         # pid-to-owner mapping preserves one UDMA issuer per peer and also
         # remains correct if rank_size ever exceeds ncore.
-        if subblock_idx == 1:
+        if subblock_idx == 1 and pid < rank_size:
+            token = dl.wait(
+                signal_ptr + global_id * loop_num_per_comm * SIGNAL_SLOT_STRIDE,
+                actual_loop_num_per_comm,
+                "sys",
+                "acquire",
+                waitValue=1,
+            )
+            put_src_ptr = dl.consume_token(peer_mem_ptr, token)
             for owner_rank in range(pid, rank_size, ncore):
                 if owner_rank != rank:
                     owner_begin = actual_loop_num_per_comm * owner_rank // rank_size
@@ -377,20 +471,35 @@ def kernel_gemm_allreduce_owner_rsag(
                         )
                         libshmem_device.putmem(
                             # dst: source-rank slot on the owner rank
-                            peer_mem_ptr + owner_offset,
+                            put_src_ptr + owner_offset,
                             # src: the same packed segment in local symmetric GM
-                            peer_mem_ptr + owner_offset,
+                            put_src_ptr + owner_offset,
                             owner_tile_count * BLOCK_SIZE_M * BLOCK_SIZE_N * elem_bytes,
                             owner_rank,
                         )
+                    # Blocking putmem completes before publishing readiness.
+                    # Empty shards still need a ready signal.
+                    dl.notify(
+                        signal_ptr
+                        + scatter_ready_slot_base
+                        + (global_id * rank_size + rank) * SIGNAL_SLOT_STRIDE,
+                        owner_rank,
+                        sig_op="set",
+                    )
+                else:
+                    # loopback: local copy tile ready
+                    dl.notify(
+                        signal_ptr
+                        + scatter_ready_slot_base
+                        + (global_id * rank_size + rank) * SIGNAL_SLOT_STRIDE,
+                        rank,
+                        sig_op="set",
+                        comm_scope="intra_node",
+                    )
 
-    # All source contributions have landed in their owner ranks.
-    libshmem_device.barrier_all()
-
-    # Owner reduction.  Rank r reduces only range r from every batch.  The
-    # reduced BF16 result overwrites source slot 0; all source values are loaded
-    # before that store, so the alias is safe.  Different owners operate on
-    # disjoint global tile ranges.
+    # reduce a batch owned by us. The reduced result overwrites our shard's source slot 0
+    # all source values are loaded before that store, so the alias is safe.
+    # Task assignment is tile-based: different ranks operate on disjoint global tile ranges.
     for global_id in range(num_loops_comm):
         actual_loop_num_per_comm = loop_num_per_comm
         output_block_id_offset = global_id * loop_num_per_comm
@@ -405,11 +514,20 @@ def kernel_gemm_allreduce_owner_rsag(
         owner_end = actual_loop_num_per_comm * (rank + 1) // rank_size
         owner_tile_count = owner_end - owner_begin
 
+        # Wait for udma put ready signal from all sources before reading the batch and
+        # before overwriting source slot 0 with the reduced result
+        token = dl.wait(
+            signal_ptr
+            + scatter_ready_slot_base
+            + global_id * rank_size * SIGNAL_SLOT_STRIDE,
+            rank_size,
+            "sys",
+            "acquire",
+            waitValue=1,
+        )
+        ready_ptr = dl.consume_token(peer_mem_ptr, token)
         # Both Vector subblocks provide 2*ncore independent reduction workers.
         # A worker owns one <=128x128 subtile and stores it exactly once.
-        reduce_split_m = BLOCK_SIZE_M // REDUCE_BLOCK_SIZE_M
-        reduce_split_n = BLOCK_SIZE_N // REDUCE_BLOCK_SIZE_N
-        reduce_parts_per_tile = reduce_split_m * reduce_split_n
         reduce_work_items = owner_tile_count * reduce_parts_per_tile
         for reduce_idx in range(local_pid, reduce_work_items, total_core):
             owner_block_id = reduce_idx // reduce_parts_per_tile
@@ -433,7 +551,7 @@ def kernel_gemm_allreduce_owner_rsag(
                     * BLOCK_SIZE_M
                 )
                 comm_offs_n = reduce_n_offset + tl.arange(0, REDUCE_BLOCK_SIZE_N)
-                local_ptrs = peer_mem_ptr + (
+                local_ptrs = ready_ptr + (
                     comm_offs_m[:, None] * BLOCK_SIZE_N + comm_offs_n[None, :]
                 )
                 # Packed tiles include padding; only output stores need a mask.
@@ -447,20 +565,28 @@ def kernel_gemm_allreduce_owner_rsag(
                 + tl.arange(0, REDUCE_BLOCK_SIZE_M)
             )
             final_packed_n = reduce_n_offset + tl.arange(0, REDUCE_BLOCK_SIZE_N)
-            final_packed_ptrs = peer_mem_ptr + (
+            final_packed_ptrs = ready_ptr + (
                 final_packed_m[:, None] * BLOCK_SIZE_N + final_packed_n[None, :]
             )
             tl.store(
                 final_packed_ptrs,
                 reduce_accumulator.to(tl.bfloat16),
             )
+            # intra-rank Owner-reduce -> AllGather handoff: drain this
+            # reduced subtile and publish its slot (one slot per reduce work item).
+            libshmem_device.quiet_lowlevel(
+                transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+            )
+            dl.notify(
+                signal_ptr
+                + reduce_done_slot_base
+                + (global_id * reduce_done_slots_per_batch + reduce_idx) * SIGNAL_SLOT_STRIDE,
+                rank,
+                sig_op="set",
+                comm_scope="intra_node",
+            )
 
-    # Every owner must finish reading source slot 0 before another owner may
-    # overwrite a disjoint slot-0 range on that rank during AllGather.
-    libshmem_device.barrier_all()
-
-    # AllGather the already reduced owner segments.  Each owner rank broadcasts
-    # only its 1/rank_size shard, preserving one UDMA issuer per target peer.
+    # broadcast the shard owned by us after the reducing by udma put
     if subblock_idx == 1:
         for target_rank in range(pid, rank_size, ncore):
             if target_rank != rank:
@@ -475,19 +601,65 @@ def kernel_gemm_allreduce_owner_rsag(
                     owner_end = actual_loop_num_per_comm * (rank + 1) // rank_size
                     owner_tile_count = owner_end - owner_begin
                     if owner_tile_count > 0:
+                        token = dl.wait(
+                            signal_ptr
+                            + reduce_done_slot_base
+                            + global_id * reduce_done_slots_per_batch * SIGNAL_SLOT_STRIDE,
+                            owner_tile_count * reduce_parts_per_tile,
+                            "sys",
+                            "acquire",
+                            waitValue=1,
+                        )
+                        gather_src_ptr = dl.consume_token(peer_mem_ptr, token)
                         owner_global_begin = output_block_id_offset + owner_begin
                         owner_offset = (
                             owner_global_begin.to(tl.int64) * BLOCK_SIZE_M * BLOCK_SIZE_N
                         )
                         libshmem_device.putmem(
-                            peer_mem_ptr + owner_offset,
-                            peer_mem_ptr + owner_offset,
+                            gather_src_ptr + owner_offset,
+                            gather_src_ptr + owner_offset,
                             owner_tile_count * BLOCK_SIZE_M * BLOCK_SIZE_N * elem_bytes,
                             target_rank,
                         )
-
-    # Every rank now has the complete reduced packed output in source slot 0.
-    libshmem_device.barrier_all()
+                    dl.notify(
+                        signal_ptr
+                        + gather_ready_slot_base
+                        + (global_id * rank_size + rank) * SIGNAL_SLOT_STRIDE,
+                        target_rank,
+                        sig_op="set",
+                    )
+            else:
+                # loopback: relay local reduce_done signal to gather_ready signal
+                for global_id in range(num_loops_comm):
+                    actual_loop_num_per_comm = loop_num_per_comm
+                    if global_id == num_loops_comm - 1:
+                        actual_loop_num_per_comm = (
+                            total_loops - global_id * loop_num_per_comm
+                        )
+                    owner_begin = actual_loop_num_per_comm * rank // rank_size
+                    owner_end = actual_loop_num_per_comm * (rank + 1) // rank_size
+                    owner_tile_count = owner_end - owner_begin
+                    chain = tl.full((), 0, tl.int32)
+                    if owner_tile_count > 0:
+                        token = dl.wait(
+                            signal_ptr
+                            + reduce_done_slot_base
+                            + global_id * reduce_done_slots_per_batch * SIGNAL_SLOT_STRIDE,
+                            owner_tile_count * reduce_parts_per_tile,
+                            "sys",
+                            "acquire",
+                            waitValue=1,
+                        )
+                        chain = dl.consume_token(chain, token)
+                    relay_signals = dl.consume_token(signal_ptr, chain)
+                    dl.notify(
+                        relay_signals
+                        + gather_ready_slot_base
+                        + (global_id * rank_size + rank) * SIGNAL_SLOT_STRIDE,
+                        rank,
+                        sig_op="set",
+                        comm_scope="intra_node",
+                    )
 
     # Unpack tile-major slot 0 to the row-major output tensor.  This local MTE
     # phase is deliberately separate because UDMA cannot copy local shmem to
@@ -497,17 +669,25 @@ def kernel_gemm_allreduce_owner_rsag(
         output_block_id_offset = global_id * loop_num_per_comm
         if global_id == num_loops_comm - 1:
             actual_loop_num_per_comm = total_loops - global_id * loop_num_per_comm
+        # wait for gather udma put ready signal
+        token = dl.wait(
+            signal_ptr
+            + gather_ready_slot_base
+            + global_id * rank_size * SIGNAL_SLOT_STRIDE,
+            rank_size,
+            "sys",
+            "acquire",
+            waitValue=1,
+        )
+        unpack_ptr = dl.consume_token(peer_mem_ptr, token)
         total_core = ncore * 2
         local_pid = pid
         if subblock_idx == 1:
             local_pid = ncore + pid
-        reduce_split_m = BLOCK_SIZE_M // REDUCE_BLOCK_SIZE_M
-        reduce_split_n = BLOCK_SIZE_N // REDUCE_BLOCK_SIZE_N
-        parts_per_tile = reduce_split_m * reduce_split_n
-        total_copy_work = actual_loop_num_per_comm * parts_per_tile
+        total_copy_work = actual_loop_num_per_comm * reduce_parts_per_tile
         for copy_idx in range(local_pid, total_copy_work, total_core):
-            block_id = copy_idx // parts_per_tile
-            copy_part = copy_idx % parts_per_tile
+            block_id = copy_idx // reduce_parts_per_tile
+            copy_part = copy_idx % reduce_parts_per_tile
             copy_part_m = copy_part // reduce_split_n
             copy_part_n = copy_part % reduce_split_n
             block_id_m, block_id_n = gemm_swizzle2d_Nz(
@@ -537,7 +717,7 @@ def kernel_gemm_allreduce_owner_rsag(
                 + tl.arange(0, REDUCE_BLOCK_SIZE_M)
             )
             packed_n = copy_n_offset + tl.arange(0, REDUCE_BLOCK_SIZE_N)
-            packed_ptrs = peer_mem_ptr + (
+            packed_ptrs = unpack_ptr + (
                 packed_m[:, None] * BLOCK_SIZE_N + packed_n[None, :]
             )
             reduced = tl.load(packed_ptrs)
@@ -549,6 +729,7 @@ def gemm_allreduce(
     B,
     C,
     peer_mem,
+    signal_mem,
     rank,
     rank_size,
     pvalue,
@@ -558,10 +739,14 @@ def gemm_allreduce(
     REDUCE_BLOCK_SIZE_M,
     REDUCE_BLOCK_SIZE_N,
 ):
-    """Launch the shape-selected BF16 GEMM-AllReduce kernel."""
+    """Launch the shape-selected BF16 GEMM-AllReduce kernel.
+
+    ``signal_mem`` must be zeroed between launches
+    """
     assert A.dtype == torch.bfloat16 and B.dtype == torch.bfloat16
     assert peer_mem.dtype == torch.bfloat16
     assert C.dtype == torch.bfloat16
+    assert signal_mem.dtype == SIGNAL_DTYPE
     M, K = A.shape
     _, N = B.shape
     ncore = driver.active.utils.get_aicore_num()
@@ -575,6 +760,7 @@ def gemm_allreduce(
         B,
         C,
         peer_mem,
+        signal_mem,
         rank,
         rank_size,
         M,
@@ -592,6 +778,7 @@ def gemm_allreduce(
         BLOCK_SIZE_K,
         REDUCE_BLOCK_SIZE_M,
         REDUCE_BLOCK_SIZE_N,
+        SIGNAL_STRIDE,
     )
 
 
@@ -974,13 +1161,38 @@ def peer_memory_size(M, K, N, world_size, ncore, config):
     transfer_tiles = (
         triton.cdiv(batch_tiles, world_size) if use_owner_rsag(M, K, N) else batch_tiles
     )
-    transfer_bytes = transfer_tiles * block_m * block_n * 2
+    transfer_bytes = transfer_tiles * block_m * block_n * DATA_ELEMENT_BYTES
     if transfer_bytes > MAX_UDMA_PUT_BYTES:
         raise ValueError(
             f"{collective_name(M, K, N)} transfer exceeds the 256 MB "
             f"UDMA putmem limit: {transfer_bytes} bytes"
         )
     return total_tiles * block_m * block_n * world_size
+
+
+def signal_region_size(M, N, ncore, world_size, config):
+    """Return the intra-NPU signal region in int32 elements for one shape.
+
+    one 64-byte cache line for every signal slot, i.e. SIGNAL_STRIDE elements
+    The region is sized for the larger of the two layouts:
+      one-shot: gemm ready + udma put ready (one per (batch, source rank)).
+      owner-rsag: gemm ready + scatter udma put ready + reduce done publish
+      (one per (batch, reduce work item)) + gather udma put ready (one per
+      (batch, source rank)).
+    """
+    block_m, block_n, _, reduce_m, reduce_n, pvalue = config
+    total_tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    num_loops_comm = triton.cdiv(total_tiles, ncore * pvalue)
+    gemm_slots = num_loops_comm * ncore * pvalue
+    reduce_parts_per_tile = (block_m // reduce_m) * (block_n // reduce_n)
+    oneshot_slots = gemm_slots + num_loops_comm * world_size
+    rsag_slots = (
+        gemm_slots
+        + num_loops_comm * world_size
+        + gemm_slots * reduce_parts_per_tile
+        + num_loops_comm * world_size
+    )
+    return max(oneshot_slots, rsag_slots) * SIGNAL_STRIDE
 
 
 def check_accuracy(C_golden, C, rank, world_size, M, K, N):
@@ -1016,14 +1228,23 @@ def run_test_distributed():
     config = (128, 256, 256, 128, 128, 32)
     block_m, block_n, block_k, reduce_m, reduce_n, pvalue = config
     peer_mem_size = peer_memory_size(M, K, N, world_size, ncore, config)
-    # The bf16 peer arena sized above is the only symmetric allocation.
-    pool_bytes = _ash_pool_bytes(peer_mem_size * 2)
+    # The signal region is tiny next to the peer arena, but it is a second
+    # symmetric allocation, so the heap has to be sized for both.
+    signal_size = signal_region_size(M, N, ncore, world_size, config)
+    pool_bytes = _ash_pool_bytes(
+        peer_mem_size * DATA_ELEMENT_BYTES  + signal_size * SIGNAL_ELEMENT_BYTES
+    )
     shmem_init(pe, world_size, pool_bytes)
     peer_mem = None
+    signal_mem = None
     try:
         peer_mem = ash.aclshmem_create_tensor(
             [peer_mem_size], dtype=dtype, device_id=local_pe
         )
+        signal_mem = ash.aclshmem_create_tensor(
+            [signal_size], dtype=SIGNAL_DTYPE, device_id=local_pe
+        )
+        signal_mem.zero_()
         A_cpu, B_cpu = generate_matrices_for_rank(pe, M, N, K, dtype)
         A_rank, B_rank = A_cpu.npu(), B_cpu.npu()
         C = torch.zeros([M, N], dtype=dtype).npu()
@@ -1033,6 +1254,7 @@ def run_test_distributed():
             B_rank,
             C,
             peer_mem,
+            signal_mem,
             pe,
             world_size,
             pvalue,
@@ -1047,6 +1269,8 @@ def run_test_distributed():
     finally:
         if peer_mem is not None:
             ash.aclshmem_free_tensor(peer_mem)
+        if signal_mem is not None:
+            ash.aclshmem_free_tensor(signal_mem)
         _ = ash.aclshmem_finalize()
 
 
