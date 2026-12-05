@@ -8,6 +8,7 @@ import torch.distributed as dist
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
+import triton_dist.language as dl
 from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id
 from triton_dist.language.extra import libshmem_device
@@ -44,6 +45,7 @@ def kernel_gemm_reduce_scatter(
     c_ptr,
     C_local_ptr,
     recv_mem_ptr,
+    signal_mem_ptr,
     rank,
     rank_size,
     M,
@@ -60,6 +62,7 @@ def kernel_gemm_reduce_scatter(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     ELEM_BYTES: tl.constexpr,
+    SIGNAL_STRIDE: tl.constexpr,
 ):
     subblock_idx = sub_vec_id()
     ncore = tl.num_programs(axis=0)
@@ -75,6 +78,8 @@ def kernel_gemm_reduce_scatter(
     # tile count stays divisible by rank_size for every world size (2..128).
     loop_num_per_comm = tl.cdiv(ncore * pvalue, rank_size) * rank_size
     num_loops_comm = tl.cdiv(total_loops, loop_num_per_comm)
+    # Fixed per-(round, rank) stride of the per-block ready-flag region.
+    max_blocks_per_rank = loop_num_per_comm // rank_size
     N_SPLIT: tl.constexpr = 4
     COLS: tl.constexpr = BLOCK_SIZE_N // N_SPLIT
     offs_rm = tl.arange(0, BLOCK_SIZE_M)
@@ -133,14 +138,52 @@ def kernel_gemm_reduce_scatter(
                 + offs_c_local_mem_n[None, :]
             )
             tl.store(C_local_ptrs, c)
-        libshmem_device.barrier_all()
+            # This block belongs to rank_idx's reduce slice, so only that card
+            # needs it: publish a per-block ready flag (SET, idempotent) to the
+            # slice owner instead of a mix-core barrier_all. The owner waits for
+            # all of its slice's block flags, so no add-counting is needed.
+            libshmem_device.quiet_lowlevel(
+                transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+            )
+            # The self slice is covered by barrier_all_vec(), so a rank does not
+            # notify itself; only peers need the ready flag.
+            if rank_idx != rank:
+                dl.notify(
+                    signal_mem_ptr
+                    + (
+                        (global_id * rank_size + rank) * max_blocks_per_rank
+                        + block_id_local
+                    )
+                    * SIGNAL_STRIDE,
+                    tl.cast(rank_idx, tl.int32),
+                    signal=1,
+                    sig_op="set",
+                )
         if subblock_idx == 0 :
             for src_rank in range(pid, rank_size, ncore):
                 if src_rank != rank:
-                    src_ptr = C_local_ptr + (
-                        global_id * loop_num_per_comm
-                        + rank * num_blocks_per_rank
-                    ) * BLOCK_SIZE_M * BLOCK_SIZE_N
+                    token = dl.wait(
+                        signal_mem_ptr
+                        + (
+                            (global_id * rank_size + src_rank)
+                            * max_blocks_per_rank
+                        )
+                        * SIGNAL_STRIDE,
+                        num_blocks_per_rank,
+                        "sys",
+                        "acquire",
+                        waitValue=1,
+                    )
+                    src_ptr = dl.consume_token(
+                        C_local_ptr
+                        + (
+                            global_id * loop_num_per_comm
+                            + rank * num_blocks_per_rank
+                        )
+                        * BLOCK_SIZE_M
+                        * BLOCK_SIZE_N,
+                        token,
+                    )
                     dst_ptr = recv_mem_ptr + (
                         global_id * loop_num_per_comm
                         + src_rank * num_blocks_per_rank
@@ -156,6 +199,9 @@ def kernel_gemm_reduce_scatter(
                     )
         libshmem_device.barrier_all_vec()
         if subblock_idx==1:
+            # barrier_all_vec() above already orders every core's C_local write
+            # (flushed by quiet_lowlevel) before this reduce, so the local slice
+            # is ready without a separate self-slot wait.
             total_work = num_blocks_per_rank * N_SPLIT
             for work_id in range(pid, total_work, ncore):
                 block_id_local = work_id // N_SPLIT
@@ -206,6 +252,7 @@ def kernel_gemm_reduce_scatter_streamk(
     c_ptr,
     C_local_ptr,
     recv_mem_ptr,
+    signal_mem_ptr,
     rank,
     rank_size,
     M,
@@ -224,6 +271,7 @@ def kernel_gemm_reduce_scatter_streamk(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     ELEM_BYTES: tl.constexpr,
+    SIGNAL_STRIDE: tl.constexpr,
 ):
     """StreamK GEMM + reduce-scatter: DP head tiles, K-split tail tiles."""
     subblock_idx = sub_vec_id()
@@ -242,6 +290,8 @@ def kernel_gemm_reduce_scatter_streamk(
     per_comm_batch_tiles = tl.cdiv(ncore * pvalue, rank_size) * rank_size
     num_comm_round = tl.cdiv(total_loops, per_comm_batch_tiles)
     per_rank_per_round = per_comm_batch_tiles // rank_size  # 每轮每 rank 标称 tile 数
+    # Per-(round, rank) tile stride; each tile owns K_SPLIT ready sub-slots.
+    max_tiles_per_rank = per_rank_per_round
 
     N_SPLIT: tl.constexpr = 4
     COLS: tl.constexpr = BLOCK_SIZE_N // N_SPLIT
@@ -307,6 +357,29 @@ def kernel_gemm_reduce_scatter_streamk(
                 offs_cl_n = tl.arange(0, BLOCK_SIZE_N)
                 cl_ptr = (C_local_ptr + offs_c_local_mem_m[:, None] * BLOCK_SIZE_N + offs_cl_n[None, :])
                 tl.store(cl_ptr, c_part)
+                # DP tile is written once; mark all K_SPLIT sub-slots ready so
+                # the owner's uniform `num_tile_per_rank * K_SPLIT` wait passes.
+                libshmem_device.quiet_lowlevel(
+                    transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+                )
+                # The self slice is covered by barrier_all_vec(), so a rank does
+                # not notify itself; only peers need the ready flag.
+                if rank_idx != rank:
+                    for dp_ks in range(K_SPLIT):
+                        dl.notify(
+                            signal_mem_ptr
+                            + (
+                                (global_id * rank_size + rank)
+                                * max_tiles_per_rank
+                                * K_SPLIT
+                                + block_id_local * K_SPLIT
+                                + dp_ks
+                            )
+                            * SIGNAL_STRIDE,
+                            tl.cast(rank_idx, tl.int32),
+                            signal=1,
+                            sig_op="set",
+                        )
 
             else:
                 # Tail tile（K 分片）
@@ -357,19 +430,59 @@ def kernel_gemm_reduce_scatter_streamk(
                 offs_cl_n = tl.arange(0, BLOCK_SIZE_N)
                 cl_ptr = (C_local_ptr + offs_c_local_mem_m[:, None] * BLOCK_SIZE_N + offs_cl_n[None, :])
                 tl.atomic_add(cl_ptr, c_part)
-
-        # 全局屏障：所有秩完成本地归约，标准区数据就绪
-        libshmem_device.barrier_all()
+                # A tail tile is accumulated by K_SPLIT partials.  Each partial
+                # publishes its own (tile, ks) sub-slot once its atomic_add is
+                # visible; the owner waits for all K_SPLIT sub-slots, so no
+                # atomic counter / conditional notify is needed.
+                libshmem_device.quiet_lowlevel(
+                    transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+                )
+                # The self slice is covered by barrier_all_vec(), so a rank does
+                # not notify itself; only peers need the ready flag.
+                if rank_idx != rank:
+                    dl.notify(
+                        signal_mem_ptr
+                        + (
+                            (global_id * rank_size + rank)
+                            * max_tiles_per_rank
+                            * K_SPLIT
+                            + block_id_local * K_SPLIT
+                            + ks
+                        )
+                        * SIGNAL_STRIDE,
+                        tl.cast(rank_idx, tl.int32),
+                        signal=1,
+                        sig_op="set",
+                    )
 
         # ---------------- Stage 3: Reduce-Scatter ----------------
         if subblock_idx == 0:
             # 3.1 getmem 拉取对端标准区数据
             for src_rank in range(pid, rank_size, ncore):
                 if src_rank != rank:
-                    src_ptr = C_local_ptr + (
-                        global_id * per_comm_batch_tiles
-                        + rank * num_tile_per_rank
-                    ) * BLOCK_SIZE_M * BLOCK_SIZE_N
+                    token = dl.wait(
+                        signal_mem_ptr
+                        + (
+                            (global_id * rank_size + src_rank)
+                            * max_tiles_per_rank
+                            * K_SPLIT
+                        )
+                        * SIGNAL_STRIDE,
+                        num_tile_per_rank * K_SPLIT,
+                        "sys",
+                        "acquire",
+                        waitValue=1,
+                    )
+                    src_ptr = dl.consume_token(
+                        C_local_ptr
+                        + (
+                            global_id * per_comm_batch_tiles
+                            + rank * num_tile_per_rank
+                        )
+                        * BLOCK_SIZE_M
+                        * BLOCK_SIZE_N,
+                        token,
+                    )
                     dst_ptr = recv_mem_ptr + (
                         global_id * per_comm_batch_tiles
                         + src_rank * num_tile_per_rank
@@ -381,6 +494,9 @@ def kernel_gemm_reduce_scatter_streamk(
 
         libshmem_device.barrier_all_vec()
         if subblock_idx == 0:
+            # barrier_all_vec() above already orders every core's C_local write
+            # (flushed by quiet_lowlevel) before this reduce, so the local slice
+            # is ready without a separate self-slot wait.
             total_work = num_tile_per_rank * N_SPLIT
             for work_id in range(pid, total_work, ncore):
                 block_id_local = work_id // N_SPLIT
@@ -432,6 +548,7 @@ def kernel_gemm_reduce_scatter_b_full_load(
     c_ptr,
     C_local_ptr,
     recv_mem_ptr,
+    signal_mem_ptr,
     rank,
     rank_size,
     M,
@@ -448,6 +565,7 @@ def kernel_gemm_reduce_scatter_b_full_load(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     ELEM_BYTES: tl.constexpr,
+    SIGNAL_STRIDE: tl.constexpr,
 ):
     """B_FULL_LOAD GEMM + reduce-scatter (whole B resident, A streamed over M)."""
     subblock_idx = sub_vec_id()
@@ -463,6 +581,8 @@ def kernel_gemm_reduce_scatter_b_full_load(
     # tile count stays divisible by rank_size for every world size (2..128).
     loop_num_per_comm = tl.cdiv(ncore * pvalue, rank_size) * rank_size
     num_loops_comm = tl.cdiv(total_loops, loop_num_per_comm)
+    # Fixed per-(round, rank) stride of the per-block ready-flag region.
+    max_blocks_per_rank = loop_num_per_comm // rank_size
     N_SPLIT: tl.constexpr = 4
     COLS: tl.constexpr = BLOCK_SIZE_N // N_SPLIT
     offs_rm = tl.arange(0, BLOCK_SIZE_M)
@@ -523,14 +643,49 @@ def kernel_gemm_reduce_scatter_b_full_load(
                 + offs_c_local_mem_n[None, :]
             )
             tl.store(C_local_ptrs, c)
-        libshmem_device.barrier_all()
+            # Per-block ready flag to the reduce-slice owner (see basic kernel).
+            libshmem_device.quiet_lowlevel(
+                transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+            )
+            # The self slice is covered by barrier_all_vec(), so a rank does not
+            # notify itself; only peers need the ready flag.
+            if rank_idx != rank:
+                dl.notify(
+                    signal_mem_ptr
+                    + (
+                        (global_id * rank_size + rank) * max_blocks_per_rank
+                        + block_id_local
+                    )
+                    * SIGNAL_STRIDE,
+                    tl.cast(rank_idx, tl.int32),
+                    signal=1,
+                    sig_op="set",
+                )
         if subblock_idx == 0:
             for src_rank in range(pid, rank_size, ncore):
                 if src_rank != rank:
-                    src_ptr = C_local_ptr + (
-                        global_id * loop_num_per_comm
-                        + rank * num_blocks_per_rank
-                    ) * BLOCK_SIZE_M * BLOCK_SIZE_N
+                    token = dl.wait(
+                        signal_mem_ptr
+                        + (
+                            (global_id * rank_size + src_rank)
+                            * max_blocks_per_rank
+                        )
+                        * SIGNAL_STRIDE,
+                        num_blocks_per_rank,
+                        "sys",
+                        "acquire",
+                        waitValue=1,
+                    )
+                    src_ptr = dl.consume_token(
+                        C_local_ptr
+                        + (
+                            global_id * loop_num_per_comm
+                            + rank * num_blocks_per_rank
+                        )
+                        * BLOCK_SIZE_M
+                        * BLOCK_SIZE_N,
+                        token,
+                    )
                     dst_ptr = recv_mem_ptr + (
                         global_id * loop_num_per_comm
                         + src_rank * num_blocks_per_rank
@@ -546,6 +701,9 @@ def kernel_gemm_reduce_scatter_b_full_load(
                     )
         libshmem_device.barrier_all_vec()
         if subblock_idx == 0:
+            # barrier_all_vec() above already orders every core's C_local write
+            # (flushed by quiet_lowlevel) before this reduce, so the local slice
+            # is ready without a separate self-slot wait.
             total_work = num_blocks_per_rank * N_SPLIT
             for work_id in range(pid, total_work, ncore):
                 block_id_local = work_id // N_SPLIT
@@ -625,12 +783,14 @@ def launch_rs_gemm(
     C,
     C_local,
     recv_mem,
+    signal_mem,
     rank,
     rank_size,
     pvalue,
     BLOCK_SIZE_M,
     BLOCK_SIZE_N,
     BLOCK_SIZE_K,
+    SIGNAL_STRIDE,
     limit_auto_multi_buffer="no-l0c",
     unit_flag=False,
 ):
@@ -662,6 +822,7 @@ def launch_rs_gemm(
             C,
             C_local,
             recv_mem,
+            signal_mem,
             rank,
             rank_size,
             M,
@@ -680,6 +841,7 @@ def launch_rs_gemm(
             BLOCK_SIZE_N=BLOCK_SIZE_N,
             BLOCK_SIZE_K=BLOCK_SIZE_K,
             ELEM_BYTES=elem_bytes,
+            SIGNAL_STRIDE=SIGNAL_STRIDE,
             limit_auto_multi_buffer_of_local_buffer=limit_auto_multi_buffer,
             unit_flag=unit_flag,
         )
@@ -690,6 +852,7 @@ def launch_rs_gemm(
         C,
         C_local,
         recv_mem,
+        signal_mem,
         rank,
         rank_size,
         M,
@@ -706,6 +869,7 @@ def launch_rs_gemm(
         BLOCK_SIZE_N,
         BLOCK_SIZE_K,
         ELEM_BYTES=elem_bytes,
+        SIGNAL_STRIDE=SIGNAL_STRIDE,
         limit_auto_multi_buffer_of_local_buffer=limit_auto_multi_buffer,
         unit_flag=unit_flag,
     )
@@ -717,12 +881,14 @@ def gemm_reduce_scatter(
     C,
     C_local,
     recv_mem,
+    signal_mem,
     rank,
     rank_size,
     pvalue,
     BLOCK_SIZE_M,
     BLOCK_SIZE_N,
     BLOCK_SIZE_K,
+    SIGNAL_STRIDE,
     limit_auto_multi_buffer="no-l0c",
     unit_flag=False,
 ):
@@ -734,12 +900,14 @@ def gemm_reduce_scatter(
         C,
         C_local,
         recv_mem,
+        signal_mem,
         rank,
         rank_size,
         pvalue,
         BLOCK_SIZE_M,
         BLOCK_SIZE_N,
         BLOCK_SIZE_K,
+        SIGNAL_STRIDE,
         limit_auto_multi_buffer=limit_auto_multi_buffer,
         unit_flag=unit_flag,
     )
@@ -1025,10 +1193,27 @@ def run_test_distributed():
     num_loops_n = (N + BLOCK_SIZE_N - 1) // BLOCK_SIZE_N
     total_loops = num_loops_m * num_loops_n
     arena_elements = total_loops * BLOCK_SIZE_M * BLOCK_SIZE_N
-    pool_bytes = _ash_pool_bytes(2 * arena_elements * dtype.itemsize)
+    signal_dtype = torch.int32
+    ## 64 byte alignment on aclshmem wait
+    SIGNAL_STRIDE = 64 // (torch.iinfo(signal_dtype).bits // 8)
+    ncore = driver.active.utils.get_aicore_num()
+    loop_num_per_comm = -(-(ncore * pvalue) // world_size) * world_size
+    num_loops_comm = -(-total_loops // loop_num_per_comm)
+    # One ready flag per block: num_loops_comm * rank_size * max_blocks_per_rank
+    # == num_loops_comm * loop_num_per_comm.
+    signal_elements = num_loops_comm * loop_num_per_comm * SIGNAL_STRIDE
+    pool_bytes = _ash_pool_bytes(
+        2 * arena_elements * dtype.itemsize
+        + signal_elements * signal_dtype.itemsize
+    )
 
     init_aclshmem(pe, world_size, pool_bytes, ash.OpEngineType.UDMA)
     dist.barrier()
+    # TODO: design a multi-buffer (ring) layout for the shmem arenas instead of
+    # sizing recv_mem/C_local by the full data shape (one tile per (m, n) loop).
+    # The current full-shape allocation occupies too much GM when the input
+    # shape and world_size are large; a small ring of staging buffers would
+    # bound the footprint.
     recv_mem_size = total_loops * BLOCK_SIZE_M * BLOCK_SIZE_N
     recv_mem = ash.aclshmem_create_tensor(
         [recv_mem_size],
@@ -1041,23 +1226,32 @@ def run_test_distributed():
         dtype=dtype,
         device_id=local_pe,
     )
+    signal_mem = ash.aclshmem_create_tensor(
+        [signal_elements],
+        dtype=signal_dtype,
+        device_id=local_pe,
+    )
     A_cpu, B_cpu = generate_matrices_for_rank(pe, M_eff, N, K, dtype)
     A_local = A_cpu.npu().contiguous()
     B_local = B_cpu.npu().contiguous()
     C = torch.zeros([m_per_rank, N], dtype=torch.float16).npu()
     C_golden = torch_gemm_reduce_scatter(A_local, B_local, world_size)
+    signal_mem.fill_(0)
+    dist.barrier()
     gemm_reduce_scatter(
         A_local,
         B_local,
         C,
         C_local,
         recv_mem,
+        signal_mem,
         pe,
         world_size,
         pvalue,
         BLOCK_SIZE_M,
         BLOCK_SIZE_N,
         BLOCK_SIZE_K,
+        SIGNAL_STRIDE,
         limit_auto_multi_buffer=limit_auto_multi_buffer,
         unit_flag=unit_flag,
     )
@@ -1083,6 +1277,7 @@ def run_test_distributed():
         )
     ash.aclshmem_free_tensor(recv_mem)
     ash.aclshmem_free_tensor(C_local)
+    ash.aclshmem_free_tensor(signal_mem)
     _ = ash.aclshmem_finalize()
 if __name__ == "__main__":
     local_pe = int(os.environ["LOCAL_RANK"])

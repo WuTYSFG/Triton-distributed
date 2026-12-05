@@ -66,7 +66,7 @@ M,K,N,algorithm,BLOCK_SIZE_M,BLOCK_SIZE_N,BLOCK_SIZE_K,pvalue,unit_flag,limit_au
 2732,6144,8192,basic,256,256,128,1,False,no-l0c
 3072,3840,18432,basic,256,256,128,1,True,no-l0c
 3072,6144,8192,basic,256,256,128,1,True,no-l0c
-3072,16384,1696,basic,256,256,128,2,True,no-l0c
+65536,128,128,b_full_load,512,128,128,2,True,no-l0c
 3328,2048,17920,basic,128,512,128,1,True,no-l0c
 3456,4096,12288,basic,256,256,128,1,True,no-l0c
 3456,12288,4096,basic,256,256,128,1,True,no-l0c
