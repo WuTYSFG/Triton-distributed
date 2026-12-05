@@ -14,6 +14,7 @@ from triton_dist.language.extra.ascend.algorithm import (
     gemm_swizzle2d,
 )
 from triton.language.extra.cann.extension import sub_vec_id
+from triton.runtime import driver
 from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
 
 
@@ -40,7 +41,6 @@ RED = "\033[91m"
 RESET = "\033[0m"
 BOLD = "\033[1m"
 
-
 @triton.jit
 def kernel_gemm_reduce_scatter(
     # Pointers to matrices
@@ -48,6 +48,8 @@ def kernel_gemm_reduce_scatter(
     b_ptr,
     c_ptr,
     peer_mem_ptr,
+    producer_signal_mem_ptr,
+    consumer_signal_mem_ptr,
     # Distributed parameters
     rank,
     rank_size,
@@ -72,6 +74,7 @@ def kernel_gemm_reduce_scatter(
     BLOCK_SIZE_K: tl.constexpr,
     COMM_BLOCK_SIZE_M: tl.constexpr,
     COMM_BLOCK_SIZE_N: tl.constexpr,
+    SIGNAL_STRIDE: tl.constexpr,
 ):
     """Kernel for computing the matmul C = A x B.
     A has shape (M, K), B has shape (K, N) and C has shape (M, N)
@@ -79,15 +82,24 @@ def kernel_gemm_reduce_scatter(
     subblock_idx = sub_vec_id()
     ncore = tl.num_programs(axis=0)
     pid = tl.program_id(axis=0)
-    loop_num_per_comm = ncore * pvalue
+    loop_num_per_comm = tl.cdiv(ncore * pvalue, rank_size) * rank_size
+    # The source stages partial GEMM tiles for each destination. Each destination
+    # keeps the same slot range when the last wave is short, so its old release
+    # credits still refer to the same physical tiles on the next trip around the ring.
+    slots_per_rank = loop_num_per_comm // rank_size
     m_per_rank = M // rank_size
     num_loops_m = tl.cdiv(m_per_rank, BLOCK_SIZE_M) * rank_size
     num_loops_n = tl.cdiv(N, BLOCK_SIZE_N)
     total_loops = num_loops_m * num_loops_n
     num_loops_comm = tl.cdiv(total_loops, loop_num_per_comm)
-    buffer_row_size = BLOCK_SIZE_M * loop_num_per_comm
+    # Each communication subtile returns one credit. Exact tiling makes the
+    # number of credits per GEMM tile constant, including masked edge tiles.
+    TILES_PER_BLOCK = (BLOCK_SIZE_M // COMM_BLOCK_SIZE_M) * (BLOCK_SIZE_N // COMM_BLOCK_SIZE_N)
     for global_id in range(0, num_loops_comm):
         buffer_id = global_id % buffer_num
+        # Each ring buffer has its own sequence of arrival stamps starting at 1.
+        # Zero means unused. Separate release counters let all readers see the stamp.
+        round_idx = global_id // buffer_num + 1
         actual_loop_num_per_comm = loop_num_per_comm
         output_block_offset_in_rank = global_id * loop_num_per_comm // rank_size
         # process tail block
@@ -131,22 +143,27 @@ def kernel_gemm_reduce_scatter(
                 # We accumulate along the K dimension.
                 accumulator += tl.dot(a, b)
             tl.extra.cann.extension.compile_hint(accumulator, "matmul_at_least_once")
-            c = accumulator
-            # -----------------------------------------------------------
-            # Write the block of the output matrix C with masks.
-            offs_peer_mem_m = (
-                buffer_id * buffer_row_size
-                + block_id * BLOCK_SIZE_M
-                + tl.arange(0, BLOCK_SIZE_M)
+            tile_in_rank = block_id % num_blocks_per_rank
+            slot = buffer_id * loop_num_per_comm + rank_idx * slots_per_rank + tile_in_rank
+            # A slot holds one GEMM tile. Its owner may overwrite it once all
+            # communication subtiles from the previous use have been read.
+            released = libshmem_device.signal_wait_until(
+                producer_signal_mem_ptr + slot * SIGNAL_STRIDE,
+                libshmem_device.ACLSHMEM_CMP_GE,
+                (round_idx - 1) * TILES_PER_BLOCK,
             )
-            offs_peer_mem_n = tl.arange(0, BLOCK_SIZE_N)
-            peer_mem_ptrs = (
-                peer_mem_ptr
-                + BLOCK_SIZE_N * offs_peer_mem_m[:, None]
-                + offs_peer_mem_n[None, :]
+            # Make the staging store address depend on the wait so the compiler
+            # preserves the overwrite-after-release ordering.
+            staging = dl.consume_token(peer_mem_ptr, released)
+            tile_rows = slot * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+            tl.store(staging + tile_rows[:, None] * BLOCK_SIZE_N
+                     + tl.arange(0, BLOCK_SIZE_N)[None, :], accumulator)
+            libshmem_device.quiet_lowlevel(transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE)
+            arrival = buffer_id * loop_num_per_comm + rank * slots_per_rank + tile_in_rank
+            libshmem_device.signal_op(
+                consumer_signal_mem_ptr + arrival * SIGNAL_STRIDE, round_idx,
+                libshmem_device.ACLSHMEM_SIGNAL_SET, rank_idx,
             )
-            tl.store(peer_mem_ptrs, c)
-        libshmem_device.barrier_all()
         comm_problem_size_m_per_rank = tl.cdiv(
             actual_loop_num_per_comm * BLOCK_SIZE_M, rank_size
         )
@@ -165,18 +182,14 @@ def kernel_gemm_reduce_scatter(
                         COMM_BLOCK_SIZE_N,
                     )
                 )
-                remote_ptr = dl.symm_at(peer_mem_ptr, target_rank)
                 comm_offs_m = (
                     tl.arange(0, COMM_BLOCK_SIZE_M)
                     + block_id_m * COMM_BLOCK_SIZE_M
-                    + rank * comm_problem_size_m_per_rank
+                    + rank * slots_per_rank * BLOCK_SIZE_M
                     + buffer_id * loop_num_per_comm * BLOCK_SIZE_M
                 )
                 comm_offs_n = (
                     tl.arange(0, COMM_BLOCK_SIZE_N) + block_id_n * COMM_BLOCK_SIZE_N
-                )
-                remote_ptrs = remote_ptr + (
-                    comm_offs_m[:, None] * BLOCK_SIZE_N + comm_offs_n[None, :]
                 )
                 block_id = block_id_m * COMM_BLOCK_SIZE_M // BLOCK_SIZE_M
                 block_id_in_rank = output_block_offset_in_rank + block_id
@@ -197,8 +210,24 @@ def kernel_gemm_reduce_scatter(
                 )
                 c_offs = stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
                 c_mask = (offs_cm[:, None] < m_per_rank) & (offs_cn[None, :] < N)
+                arrival = (buffer_id * loop_num_per_comm + target_rank * slots_per_rank
+                           + block_id)
+                ready = libshmem_device.signal_wait_until(
+                    consumer_signal_mem_ptr + arrival * SIGNAL_STRIDE,
+                    libshmem_device.ACLSHMEM_CMP_GE, round_idx,
+                )
+                remote_ptr = dl.consume_token(dl.symm_at(peer_mem_ptr, target_rank), ready)
+                remote_ptrs = remote_ptr + (
+                    comm_offs_m[:, None] * BLOCK_SIZE_N + comm_offs_n[None, :]
+                )
                 c_temp = tl.load(remote_ptrs)
                 tl.atomic_add(c_ptr + c_offs, c_temp, mask=c_mask)
+                libshmem_device.quiet_lowlevel(transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE)
+                slot = buffer_id * loop_num_per_comm + rank * slots_per_rank + block_id
+                libshmem_device.signal_op(
+                    producer_signal_mem_ptr + slot * SIGNAL_STRIDE, 1,
+                    libshmem_device.ACLSHMEM_SIGNAL_ADD, target_rank,
+                )
 
 
 def gemm_reduce_scatter(
@@ -206,6 +235,8 @@ def gemm_reduce_scatter(
     B,
     C,
     peer_mem,
+    producer_signal_mem_ptr,
+    consumer_signal_mem_ptr,
     rank,
     rank_size,
     buffer_num,
@@ -215,17 +246,25 @@ def gemm_reduce_scatter(
     BLOCK_SIZE_K,
     COMM_BLOCK_SIZE_M,
     COMM_BLOCK_SIZE_N,
+    SIGNAL_STRIDE,
 ):
     """consume gemm"""
     M, K = A.shape
     _, N = B.shape
-    ncore = 20
-    assert ncore <= 20, "block num should less than or equal physical aicore num"
+    ncore = driver.active.utils.get_aicore_num()
+    # Reduce-scatter assigns equal output rows to each rank, and the ring
+    # layout assigns equal numbers of GEMM slots per rank in a full wave.
+    if M % rank_size or (pvalue * ncore) % rank_size:
+        raise ValueError("row count and GEMM tiles per wave must be divisible by rank size")
+    # Stamps and credits count from zero on every launch. Finish the local
+    # resets on every rank before a fast peer can publish its first stamp.
     kernel_gemm_reduce_scatter[ncore, 1, 1](
         A,
         B,
         C,
         peer_mem,
+        producer_signal_mem_ptr,
+        consumer_signal_mem_ptr,
         rank,
         rank_size,
         buffer_num,
@@ -244,6 +283,7 @@ def gemm_reduce_scatter(
         BLOCK_SIZE_K,
         COMM_BLOCK_SIZE_M,
         COMM_BLOCK_SIZE_N,
+        SIGNAL_STRIDE,
     )
 
 
@@ -281,15 +321,18 @@ def run_test_distributed():
     COMM_BLOCK_SIZE_N = 256
     buffer_num = 2
     pvalue = 4
-    ncore = 20
+    ncore = driver.active.utils.get_aicore_num()
     pe = dist.get_rank()
     local_pe = int(os.environ["LOCAL_RANK"])
     world_size = dist.get_world_size()
-    # The fp32 peer staging below is the only symmetric allocation; size the
-    # heap from it, page-aligned.
-    peer_mem_size = BLOCK_SIZE_M * pvalue * ncore * buffer_num * BLOCK_SIZE_N
-    pool_bytes = _ash_pool_bytes(peer_mem_size * 4)
-
+    loop_num_per_comm = -(-(ncore * pvalue) // world_size) * world_size
+    peer_mem_size = BLOCK_SIZE_M * loop_num_per_comm * buffer_num * BLOCK_SIZE_N
+    signal_dtype = torch.int32
+    SIGNAL_STRIDE = 64 // (torch.iinfo(signal_dtype).bits // 8)
+    element_bit = torch.iinfo(torch.int32).bits // 8
+    signal_mem_size = pvalue * ncore * buffer_num * SIGNAL_STRIDE
+    signal_mem_count = 2
+    pool_bytes = _ash_pool_bytes(peer_mem_size * element_bit + signal_mem_count * signal_mem_size * element_bit)
     init_aclshmem(pe, world_size, pool_bytes, ash.OpEngineType.MTE)
 
     peer_mem = ash.aclshmem_create_tensor(
@@ -297,7 +340,20 @@ def run_test_distributed():
         dtype=torch.float32,
         device_id=local_pe,
     )
-
+    producer_signal_mem = ash.aclshmem_create_tensor(
+        [signal_mem_size],
+        dtype=signal_dtype,
+        device_id=local_pe,
+    )
+    consumer_signal_mem = ash.aclshmem_create_tensor(
+        [signal_mem_size],
+        dtype=signal_dtype,
+        device_id=local_pe,
+    )
+    producer_signal_mem.zero_()
+    consumer_signal_mem.zero_()
+    torch.npu.synchronize()
+    dist.barrier()
     # Each rank creates its own local A and B tensors
     A_local = torch.randn([M, K], dtype=dtype).npu()
     B_local = torch.randn([K, N], dtype=dtype).npu()
@@ -315,6 +371,8 @@ def run_test_distributed():
         B_local,
         C,
         peer_mem,
+        producer_signal_mem,
+        consumer_signal_mem,
         pe,
         world_size,
         buffer_num,
@@ -324,9 +382,9 @@ def run_test_distributed():
         BLOCK_SIZE_K,
         COMM_BLOCK_SIZE_M,
         COMM_BLOCK_SIZE_N,
+        SIGNAL_STRIDE,
     )
     torch.npu.synchronize()
-
     passed = torch.tensor([1], dtype=torch.int32).npu()
     error_msg = ""
     try:
@@ -361,6 +419,8 @@ def run_test_distributed():
         )
 
     ash.aclshmem_free_tensor(peer_mem)
+    ash.aclshmem_free_tensor(producer_signal_mem)
+    ash.aclshmem_free_tensor(consumer_signal_mem)
     _ = ash.aclshmem_finalize()
 
 

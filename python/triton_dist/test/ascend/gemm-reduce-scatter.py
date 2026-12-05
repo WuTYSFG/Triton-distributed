@@ -18,7 +18,7 @@ import torch.distributed as dist
 
 from prof import run_options, check_all_ranks_close, load_tutorial, prof, prof_report
 from utils import init_aclshmem
-
+from triton.runtime import driver
 tut = load_tutorial("gemm-reduce-scatter")
 
 
@@ -31,27 +31,35 @@ def main():
     COMM_BLOCK_SIZE_N = 256
     buffer_num = 2
     pvalue = 4
-    ncore = 20
+    ncore = driver.active.utils.get_aicore_num()
     pe = dist.get_rank()
     local_pe = int(os.environ["LOCAL_RANK"])
     world_size = dist.get_world_size()
 
-    # fp32 peer staging elements; the heap is sized before aclshmem_init.
-    peer_mem_size = BLOCK_SIZE_M * pvalue * ncore * buffer_num * BLOCK_SIZE_N
-
-    init_aclshmem(
-        pe,
-        world_size,
-        tut._ash_pool_bytes(peer_mem_size * torch.float32.itemsize),
-        ash.OpEngineType.MTE,
-    )
-
+    # The fp32 peer staging below is the only symmetric allocation; size the
+    # heap from it, page-aligned.
+    loop_num_per_comm = -(-(ncore * pvalue) // world_size) * world_size
+    peer_mem_size = BLOCK_SIZE_M * loop_num_per_comm * buffer_num * BLOCK_SIZE_N
+    signal_dtype = torch.int32
+    SIGNAL_STRIDE = 64 // (torch.iinfo(signal_dtype).bits // 8)
+    signal_mem_size = pvalue * ncore * buffer_num * SIGNAL_STRIDE
+    pool_bytes = tut._ash_pool_bytes(peer_mem_size * 4 + 2 * signal_mem_size * 4)
+    init_aclshmem(pe, world_size, pool_bytes, ash.OpEngineType.MTE)
     peer_mem = ash.aclshmem_create_tensor(
         [peer_mem_size],
         dtype=torch.float32,
         device_id=local_pe,
     )
-
+    producer_signal_mem = ash.aclshmem_create_tensor(
+        [signal_mem_size],
+        dtype=signal_dtype,
+        device_id=local_pe,
+    )
+    consumer_signal_mem = ash.aclshmem_create_tensor(
+        [signal_mem_size],
+        dtype=signal_dtype,
+        device_id=local_pe,
+    )
     A_local = torch.randn([M, K], dtype=dtype).npu()
     B_local = torch.randn([K, N], dtype=dtype).npu()
     C = torch.zeros([M // world_size, N], dtype=torch.float32).npu()
@@ -61,14 +69,23 @@ def main():
     B_list = [torch.empty_like(B_local) for _ in range(world_size)]
     dist.all_gather(A_list, A_local)
     dist.all_gather(B_list, B_local)
+    
+    def reset_mem():
+        C.zero_()
+        producer_signal_mem.zero_()
+        consumer_signal_mem.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
 
-    @prof(label="gemm_reduce_scatter", prepare=C.zero_)
+    @prof(label="gemm_reduce_scatter", prepare=reset_mem)
     def run_kernel():
         tut.gemm_reduce_scatter(
             A_local,
             B_local,
             C,
             peer_mem,
+            producer_signal_mem,
+            consumer_signal_mem,
             pe,
             world_size,
             buffer_num,
@@ -78,6 +95,7 @@ def main():
             BLOCK_SIZE_K,
             COMM_BLOCK_SIZE_M,
             COMM_BLOCK_SIZE_N,
+            SIGNAL_STRIDE,
         )
 
     @prof(label="torch_gemm_reduce_scatter")
@@ -92,6 +110,8 @@ def main():
     )
 
     ash.aclshmem_free_tensor(peer_mem)
+    ash.aclshmem_free_tensor(producer_signal_mem)
+    ash.aclshmem_free_tensor(consumer_signal_mem)
     _ = ash.aclshmem_finalize()
 
 
