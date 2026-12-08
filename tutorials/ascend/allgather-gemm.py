@@ -7,6 +7,7 @@ import shmem as ash
 import torch.distributed as dist
 import triton
 import triton.language as tl
+from triton.runtime import driver
 import triton_dist.language as dl
 from triton_dist.language.extra import libshmem_device
 from triton_dist.language.extra.ascend.algorithm import (
@@ -15,6 +16,21 @@ from triton_dist.language.extra.ascend.algorithm import (
 )
 from triton.language.extra.cann.extension import sub_vec_id
 from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
+
+
+SIGNAL_DTYPE = torch.int32
+SIGNAL_STRIDE = 16  # 16 int32 elements = 64-byte cacheline aligned signal slot
+
+
+def _align_page(nbytes: int) -> int:
+    return -(-nbytes // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+
+
+def signal_mem_elems(world_size: int, buffer_num: int, ncore: int | None = None) -> int:
+    """Return int32 elements for per-core ready and consumed signal slots."""
+    if ncore is None:
+        ncore = driver.active.utils.get_aicore_num()
+    return buffer_num * world_size * (2 * ncore) * SIGNAL_STRIDE
 
 
 def _ash_pool_bytes(required: int) -> int:
@@ -48,6 +64,7 @@ def kernel_allgather_gemm(
     b_ptr,
     c_ptr,
     peer_mem_ptr,
+    signal_mem_ptr,
     # Distributed parameters
     rank,
     rank_size,
@@ -72,6 +89,7 @@ def kernel_allgather_gemm(
     BLOCK_SIZE_K: tl.constexpr,
     COMM_BLOCK_SIZE_M: tl.constexpr,
     COMM_BLOCK_SIZE_K: tl.constexpr,
+    SIG_STRIDE: tl.constexpr,
 ):
     """Kernel for computing the matmul C = A x B.
     A has shape (M, K), B has shape (K, N) and C has shape (M, N)
@@ -83,8 +101,10 @@ def kernel_allgather_gemm(
     num_loops_m = tl.cdiv(M, BLOCK_SIZE_M * pvalue)
     num_loops_n = tl.cdiv(N, BLOCK_SIZE_N)
     buffer_row_size = BLOCK_SIZE_M * pvalue * rank_size
+    consumed_offset = buffer_num * rank_size * ncore
     for global_id_m in range(0, num_loops_m):
         buffer_id = global_id_m % buffer_num
+        gen = global_id_m // buffer_num + 1
         actual_block_size_m = BLOCK_SIZE_M * pvalue
         # process tail block
         if global_id_m == num_loops_m - 1:
@@ -93,6 +113,18 @@ def kernel_allgather_gemm(
         comm_num_m_blocks = tl.cdiv(actual_block_size_m, COMM_BLOCK_SIZE_M)
         comm_num_k_blocks = tl.cdiv(K, COMM_BLOCK_SIZE_K)
         if subblock_idx == 0:
+            peer_mem_send_ptr = peer_mem_ptr
+            if global_id_m >= buffer_num:
+                consumed_token = dl.wait(
+                    signal_mem_ptr
+                    + (consumed_offset + buffer_id * rank_size * ncore)
+                    * SIG_STRIDE,
+                    rank_size * ncore,
+                    "sys",
+                    "acquire",
+                    waitValue=gen - 1,
+                )
+                peer_mem_send_ptr = dl.consume_token(peer_mem_ptr, consumed_token)
             for k in range(
                 pid, comm_num_m_blocks * comm_num_k_blocks * rank_size, ncore
             ):
@@ -106,7 +138,7 @@ def kernel_allgather_gemm(
                         COMM_BLOCK_SIZE_K,
                     )
                 )
-                remote_ptr = dl.symm_at(peer_mem_ptr, target_rank)
+                remote_ptr = dl.symm_at(peer_mem_send_ptr, target_rank)
                 comm_offs_m = (
                     tl.arange(0, COMM_BLOCK_SIZE_M)
                     + block_id_m * COMM_BLOCK_SIZE_M
@@ -142,7 +174,27 @@ def kernel_allgather_gemm(
                 tl.store(
                     remote_ptrs, a, mask=(comm_offs_k[None, :] < K) & peermem_comm_msk_m
                 )
-        libshmem_device.barrier_all()
+        libshmem_device.quiet_lowlevel(
+            transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+        )
+        if subblock_idx == 0:
+            for target_rank in range(rank_size):
+                dl.notify(
+                    signal_mem_ptr
+                    + ((buffer_id * rank_size + rank) * ncore + pid) * SIG_STRIDE,
+                    target_rank,
+                    signal=gen,
+                    sig_op="set",
+                )
+        ready_token = dl.wait(
+            signal_mem_ptr + (buffer_id * rank_size * ncore) * SIG_STRIDE,
+            rank_size * ncore,
+            "sys",
+            "acquire",
+            waitValue=gen,
+        )
+        peer_mem_ready_ptr = dl.consume_token(peer_mem_ptr, ready_token)
+        signal_mem_ready_ptr = dl.consume_token(signal_mem_ptr, ready_token)
         num_tiles_m = tl.cdiv(actual_block_size_m, BLOCK_SIZE_M)
         for block_id in range(pid, num_tiles_m * num_loops_n * rank_size, ncore):
             block_id_m, block_id_n = gemm_swizzle2d(
@@ -169,7 +221,7 @@ def kernel_allgather_gemm(
             msk_n = offs_bn[None, :] < N
             for block_id_k in range(0, num_k_blocks):
                 offs_k = tl.arange(0, BLOCK_SIZE_K) + block_id_k * BLOCK_SIZE_K
-                a_ptrs = peer_mem_ptr + (
+                a_ptrs = peer_mem_ready_ptr + (
                     matmul_offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
                 )
                 b_ptrs = b_ptr + (
@@ -197,6 +249,23 @@ def kernel_allgather_gemm(
                 offs_cn[None, :] < N
             )
             tl.store(c_ptrs, c, mask=c_mask)
+        if global_id_m + buffer_num < num_loops_m:
+            libshmem_device.quiet_lowlevel(
+                transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+            )
+            for target_rank in range(rank_size):
+                dl.notify(
+                    signal_mem_ready_ptr
+                    + (
+                        consumed_offset
+                        + (buffer_id * rank_size + rank) * ncore
+                        + pid
+                    )
+                    * SIG_STRIDE,
+                    target_rank,
+                    signal=gen,
+                    sig_op="set",
+                )
 
 
 def allgather_gemm(
@@ -204,6 +273,7 @@ def allgather_gemm(
     B,
     C,
     peer_mem,
+    signal_mem,
     rank,
     rank_size,
     buffer_num,
@@ -224,6 +294,7 @@ def allgather_gemm(
         B,
         C,
         peer_mem,
+        signal_mem,
         rank,
         rank_size,
         buffer_num,
@@ -242,6 +313,7 @@ def allgather_gemm(
         BLOCK_SIZE_K,
         COMM_BLOCK_SIZE_M,
         COMM_BLOCK_SIZE_K,
+        SIGNAL_STRIDE,
     )
 
 
@@ -279,18 +351,27 @@ def run_test_distributed():
     pe = dist.get_rank()
     local_pe = int(os.environ["LOCAL_RANK"])
     world_size = dist.get_world_size()
-    # The fp16 peer staging below is the only symmetric allocation; size the
-    # heap from it, page-aligned.
+    # Size the symmetric heap from both peer staging and signal allocations,
+    # each page-aligned independently.
     peer_mem_size = (
         BLOCK_SIZE_M * pvalue * world_size * buffer_num * max(K, BLOCK_SIZE_K)
     )
-    pool_bytes = _ash_pool_bytes(peer_mem_size * dtype.itemsize)
+    signal_size = signal_mem_elems(world_size, buffer_num)
+    pool_bytes = _ash_pool_bytes(
+        _align_page(peer_mem_size * dtype.itemsize)
+        + _align_page(signal_size * SIGNAL_DTYPE.itemsize)
+    )
 
     init_aclshmem(pe, world_size, pool_bytes, ash.OpEngineType.MTE)
 
     peer_mem = ash.aclshmem_create_tensor(
         [peer_mem_size],
         dtype=dtype,
+        device_id=local_pe,
+    )
+    signal_mem = ash.aclshmem_create_tensor(
+        [signal_size],
+        dtype=SIGNAL_DTYPE,
         device_id=local_pe,
     )
 
@@ -302,11 +383,15 @@ def run_test_distributed():
     C = torch.zeros([M * world_size, N], dtype=dtype).npu()
 
     C_golden = torch_allgather_gemm(A_local, B, world_size)
+    signal_mem.zero_()
+    torch.npu.synchronize()
+    dist.barrier()
     allgather_gemm(
         A_local,
         B,
         C,
         peer_mem,
+        signal_mem,
         pe,
         world_size,
         buffer_num,
@@ -350,6 +435,7 @@ def run_test_distributed():
     if any(r.item() == 0 for r in all_passed):
         raise AssertionError(error_msg or "allgather_gemm correctness check failed")
 
+    ash.aclshmem_free_tensor(signal_mem)
     ash.aclshmem_free_tensor(peer_mem)
     _ = ash.aclshmem_finalize()
 

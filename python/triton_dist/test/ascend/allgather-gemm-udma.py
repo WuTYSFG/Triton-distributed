@@ -10,9 +10,11 @@
 
 import csv
 import os
+import statistics
 from pathlib import Path
 
 import torch
+import torch_npu  # noqa: F401
 import torch.distributed as dist
 from prof import (
     check_all_ranks_close,
@@ -83,9 +85,15 @@ def run_test_case(config, pe, world_size, dtype):
     peer_mem_size = peer_staging_elems(
         block_m, block_k, K, world_size, BUFFER_NUM, pvalue
     )
+    signal_size = tut.signal_mem_elems(world_size, BUFFER_NUM)
     peer_mem = ash.aclshmem_create_tensor(
         [peer_mem_size],
         dtype=dtype,
+        device_id=local_pe,
+    )
+    signal_mem = ash.aclshmem_create_tensor(
+        [signal_size],
+        dtype=tut.SIGNAL_DTYPE,
         device_id=local_pe,
     )
     # Each rank creates its own local A and B tensors
@@ -95,7 +103,11 @@ def run_test_case(config, pe, world_size, dtype):
     B = torch.rand([K, N], dtype=dtype).npu()*2-1
     C = torch.zeros([M * world_size, N], dtype=torch.float32).npu()
 
-    @prof(label="allgather_gemm_udma", prepare=C.zero_)
+    def reset_kernel_state():
+        C.zero_()
+        signal_mem.zero_()
+
+    @prof(label="allgather_gemm_udma", prepare=reset_kernel_state)
     def run_kernel():
         tut.launch_allgather_gemm(
             template,
@@ -103,6 +115,7 @@ def run_test_case(config, pe, world_size, dtype):
             B,
             C,
             peer_mem,
+            signal_mem,
             pe,
             world_size,
             BUFFER_NUM,
@@ -125,13 +138,26 @@ def run_test_case(config, pe, world_size, dtype):
         f"BK={block_k} p={pvalue} unit_flag={unit_flag} "
         f"limit_auto_multi_buffer={limit_auto_multi_buffer}"
     )
+    speedup = None
     try:
         C_golden = run_golden()
         run_kernel()
         prof_report(run_golden, run_kernel, context=context)
+        if (
+            perf_enabled()
+            and run_golden.prof is not None
+            and run_kernel.prof is not None
+            and run_kernel.prof.mean > 0
+        ):
+            speedup = run_golden.prof.mean / run_kernel.prof.mean
         check_all_ranks_close(C.to(torch.float16), C_golden, rtol=1e-3, atol=1e-3, context=f"C {context}")
     finally:
+        torch.npu.synchronize()
+        dist.barrier()
+        ash.aclshmem_free_tensor(signal_mem)
         ash.aclshmem_free_tensor(peer_mem)
+        dist.barrier()
+    return speedup
 
 
 if __name__ == "__main__":
@@ -168,18 +194,44 @@ if __name__ == "__main__":
             )
     dist.barrier()
 
-    # One heap for the whole CSV sweep: the largest case's peer staging.
-    max_required = max(
-        peer_staging_elems(
-            config[4], config[6], config[1], world_size, BUFFER_NUM, config[7]
+    # One heap for the whole CSV sweep: largest peer staging + signal buffer,
+    # each page-aligned independently.
+    signal_bytes = tut._align_page(
+        tut.signal_mem_elems(world_size, BUFFER_NUM) * tut.SIGNAL_DTYPE.itemsize
+    )
+    max_required = (
+        max(
+            tut._align_page(
+                peer_staging_elems(
+                    config[4], config[6], config[1], world_size, BUFFER_NUM, config[7]
+                )
+                * dtype.itemsize
+            )
+            for config in selected
         )
-        * dtype.itemsize
-        for config in selected
+        + signal_bytes
     )
     shmem_init(pe, world_size, tut._ash_pool_bytes(max_required))
+    speedups = []
     try:
         for config in selected:
-            run_test_case(config, pe, world_size, dtype)
+            speedup = run_test_case(config, pe, world_size, dtype)
+            if speedup is not None:
+                speedups.append(speedup)
+        if pe == 0 and perf_enabled():
+            if speedups:
+                print(
+                    f"[AVERAGE] ranks={world_size} case={options.case} "
+                    f"cases={len(speedups)} mean_speedup={statistics.mean(speedups):.4f} "
+                    f"geomean_speedup={statistics.geometric_mean(speedups):.4f} "
+                    "(golden_ms/kernel_ms, equal weight per shape)",
+                    flush=True,
+                )
+            else:
+                print(
+                    "[AVERAGE] mean_speedup=N/A geomean_speedup=N/A (no timed samples)",
+                    flush=True,
+                )
     finally:
         ash.aclshmem_finalize()
         dist.destroy_process_group()
