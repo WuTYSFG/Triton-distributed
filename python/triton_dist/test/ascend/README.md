@@ -125,6 +125,17 @@ Shape sweep configuration:
 
 Random mode samples the combinations produced by these settings.
 
+MoE Dispatch also accepts `MOE_D` (hidden sizes, default `4096,12288`). Select `random`, `hot`, or `skewed` with `MOE_ROUTE_MODES`. For a two-rank BF16 check against Torch/HCCL, run:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1 QP_NUM=2 MOE_COMM_TILE_ROWS=32 \
+MOE_N_LIST=256 MOE_TOPK_LIST=2 MOE_NLE_LIST=4 MOE_D=128 MOE_ROUTE_MODES=random,hot \
+torchrun --standalone --nproc_per_node=2 \
+  python/triton_dist/test/ascend/moe-dispatch-udma.py --mode=verify
+```
+
+Use `--mode=both` to also report timings. The timed dispatch kernel starts from the inputs and send/receive counts; it includes building offsets and the sender schedule, packing, UDMA transfers, and restoring the output. Input generation, count exchange, and workspace allocation are outside the timed region. Reverse All-to-All uses the same `COMM_BLOCK_S` and `LOCAL_BLOCK_S` settings as its tutorial. See the [UDMA routing and tile settings](../../../../tutorials/ascend/README.md#udma-multi-qp-routing) for both operators.
+
 Quick performance run from the repository root:
 
 ```bash

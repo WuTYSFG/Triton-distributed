@@ -77,6 +77,31 @@ torchrun --standalone --nproc_per_node=2 \
 
 Inputs for these GEMM examples are generated on the device by each rank, so no additional input files are required.
 
+### UDMA multi-QP routing
+
+MoE Dispatch and Reverse All-to-All allocate `QP_NUM` queue pairs per peer before SHMEM initialization (default `2`). Use the same settings on every rank. Both operators group peers by node and frame. `torchrun` supplies `LOCAL_WORLD_SIZE` for ranks per node. Set `NODES_PER_FRAME` to the physical number of nodes per frame for a multi-frame job. By default, all nodes belong to one frame.
+
+| Active QPs by tier | MoE Dispatch default | Reverse All-to-All default |
+| --- | --- | --- |
+| `INTRA_NODE_QP_NUM` (same node) | `QP_NUM` | `QP_NUM` |
+| `INTER_NODE_QP_NUM` (different nodes, same frame) | `QP_NUM` | `QP_NUM` |
+| `INTER_FRAME_QP_NUM` (different frames) | `QP_NUM` | `QP_NUM` |
+
+Each tier uses QPs starting at index `0`. Within a node, blocks rotate across active QPs. Across nodes, `INTER_NODE_QP_CHUNK0` / `INTER_NODE_QP_CHUNK1` and `INTER_FRAME_QP_CHUNK0` / `INTER_FRAME_QP_CHUNK1` weight the two groups of blocks in each scheduling window (default `3:1`).
+
+SHMEM selects the network layers by default (`QP_SET_NET_LAYER=0`). To request a layer for each QP, set `QP_NUM=2 QP_SET_NET_LAYER=1 QP_NET_LAYERS=0,1` on all ranks. With selection enabled, the list takes one `0` or `1` per allocated QP, or defaults to all zeros if omitted. Explicit selection requires SHMEM's `aclshmemx_set_qp_net_layer` API. Both operators use remote scalar stores for acknowledgements, so peers must be able to address each other's SHMEM signal memory.
+
+### MoE Dispatch
+
+`moe-dispatch-udma.py` uses one resident kernel to build routing offsets, gather BF16 tokens, send tiles to peers, and restore output in expert-major, then source-rank order. Tokens assigned to local experts are copied directly to the output. Run the fixed Torch/HCCL correctness check with four NPUs.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+torchrun --standalone --nproc_per_node=4 tutorials/ascend/moe-dispatch-udma.py
+```
+
+`MOE_COMM_TILE_ROWS` controls rows per put (default `128`). `MOE_LOCAL_TILE_ROWS` and `MOE_LOCAL_TILE_COLS` bound local gather and copy tiles (defaults `16` and `2048`). `MOE_RING_DEPTH` sets the number of source slots per sender (default `2`), and `MOE_STAGE_DEPTH` caps receive slots per source (default `64`). `MOE_SEND_WINDOW` limits outstanding puts per sender and must be between `1` and `MOE_RING_DEPTH`.
+
 ### Reverse All-to-All
 
 | File | Version/Purpose | Launch command |
@@ -85,16 +110,19 @@ Inputs for these GEMM examples are generated on the device by each rank, so no a
 | `reverse-all2all-udma.py` | UDMA version | `torchrun <torchrun_args> tutorials/ascend/reverse-all2all-udma.py` |
 | `reverse-all2all-udma-autotune.py` | UDMA autotune experiment entry point | See [UDMA Autotune](#udma-autotune) |
 
-Run the MTE/UDMA version:
+Run the UDMA sweep with two active intra-node QPs and 2,048 rows per communication block.
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
 ASH_MASTER_ADDR=127.0.0.1 ASH_MASTER_PORT=9570 \
+QP_NUM=2 INTRA_NODE_QP_NUM=2 COMM_BLOCK_S=2048 LOCAL_BLOCK_S=512 \
 torchrun --standalone --nproc_per_node=2 \
   tutorials/ascend/reverse-all2all-udma.py
 ```
 
-By default, `04` iterates over the shape set defined in the script and checks every case.
+`COMM_BLOCK_S` sets the rows per UDMA put and staging slot. `LOCAL_BLOCK_S` sets the rows per local copy tile. Both default to `512`, and `LOCAL_BLOCK_S` must be a positive power of two. Increasing `COMM_BLOCK_S` uses more staging memory (eight slots per sender) while keeping the local tile size fixed.
+
+For multi-rank BF16 runs, the largest put is `min(S, COMM_BLOCK_S) * H * D * 2` bytes, where `S` and `H` are the per-rank sequence length and head count. The launcher accepts up to and including **256 MiB** per put. If a sweep case exceeds the limit, reduce `COMM_BLOCK_S`.
 
 #### UDMA Autotune
 

@@ -77,6 +77,31 @@ torchrun --standalone --nproc_per_node=2 \
 
 这些 GEMM 示例的输入由各 rank 在设备上生成，不需要额外的输入文件。
 
+### UDMA 多 QP 路由
+
+MoE Dispatch 和 Reverse All-to-All 在 SHMEM 初始化前为每个对端分配 `QP_NUM` 个队列对（QP），默认为 `2`。各 rank 应使用相同配置。两个算子按节点和机框对对端分组。`torchrun` 通过 `LOCAL_WORLD_SIZE` 提供每节点的 rank 数。跨框运行时，将 `NODES_PER_FRAME` 设为每个物理机框的节点数，默认将所有节点视为同一框。
+
+| 各层使用的 QP 数 | MoE Dispatch 默认值 | Reverse All-to-All 默认值 |
+| --- | --- | --- |
+| `INTRA_NODE_QP_NUM`（机内） | `QP_NUM` | `QP_NUM` |
+| `INTER_NODE_QP_NUM`（框内跨机） | `QP_NUM` | `QP_NUM` |
+| `INTER_FRAME_QP_NUM`（跨框） | `QP_NUM` | `QP_NUM` |
+
+每层都从编号 `0` 开始使用 QP。机内通信块在启用的 QP 上轮转。框内跨机和跨框分别用 `INTER_NODE_QP_CHUNK0` / `INTER_NODE_QP_CHUNK1` 和 `INTER_FRAME_QP_CHUNK0` / `INTER_FRAME_QP_CHUNK1` 设置每个调度窗口内两组通信块的数量比例，默认为 `3:1`。
+
+默认由 SHMEM 选择网络层（`QP_SET_NET_LAYER=0`）。如需为两个 QP 分别请求第 0、1 层，在所有 rank 设置 `QP_NUM=2 QP_SET_NET_LAYER=1 QP_NET_LAYERS=0,1`。启用选层后，每个已分配的 QP 对应一个 `0` 或 `1`，省略列表时全部请求第 0 层。显式选层需要 SHMEM 提供 `aclshmemx_set_qp_net_layer` 接口。两个算子均通过远端标量写入确认消费进度，因此各通信对端需要能直接访问彼此的 SHMEM 信号内存。
+
+### MoE Dispatch
+
+`moe-dispatch-udma.py` 用一个常驻 kernel 计算路由偏移、收集 BF16 token、向对端发送分块，再按专家优先、源 rank 次之的顺序恢复输出。分配给本地专家的 token 直接写入输出。下面的命令使用四张 NPU 运行固定用例，与 Torch/HCCL 参考结果做精确比对。
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+torchrun --standalone --nproc_per_node=4 tutorials/ascend/moe-dispatch-udma.py
+```
+
+`MOE_COMM_TILE_ROWS` 控制每次 put 的行数（默认 `128`）。`MOE_LOCAL_TILE_ROWS` 和 `MOE_LOCAL_TILE_COLS` 控制本地收集和拷贝的分块大小（默认 `16` 行、`2048` 列）。`MOE_RING_DEPTH` 设置每个发送方的源缓冲槽数（默认 `2`），`MOE_STAGE_DEPTH` 限制每个源 rank 的接收槽数（默认 `64`）。`MOE_SEND_WINDOW` 限制每个发送方在途的 put 数量，取值为 `1` 到 `MOE_RING_DEPTH`。
+
 ### Reverse All-to-All
 
 | 文件 | 版本/用途 | 启动命令 |
@@ -85,16 +110,19 @@ torchrun --standalone --nproc_per_node=2 \
 | `reverse-all2all-udma.py` | UDMA 版本 | `torchrun <torchrun_args> tutorials/ascend/reverse-all2all-udma.py` |
 | `reverse-all2all-udma-autotune.py` | UDMA autotune 实验入口 | 见 [UDMA 自动调优](#udma-autotune) |
 
-运行 MTE/UDMA 版本：
+下面的 UDMA 命令在机内启用两个 QP，每个通信块传输 2048 行。
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 \
 ASH_MASTER_ADDR=127.0.0.1 ASH_MASTER_PORT=9570 \
+QP_NUM=2 INTRA_NODE_QP_NUM=2 COMM_BLOCK_S=2048 LOCAL_BLOCK_S=512 \
 torchrun --standalone --nproc_per_node=2 \
   tutorials/ascend/reverse-all2all-udma.py
 ```
 
-`04` 默认会遍历脚本内定义的 shape 集合并校验每个 case。
+`COMM_BLOCK_S` 控制每次 UDMA put 和每个暂存槽的行数，`LOCAL_BLOCK_S` 控制本地拷贝的分块行数。两者默认均为 `512`，其中 `LOCAL_BLOCK_S` 必须是正的 2 的幂。增大 `COMM_BLOCK_S` 会增加暂存内存（每个发送方有 8 个槽），本地拷贝仍按 `LOCAL_BLOCK_S` 分块。
+
+多 rank BF16 运行时，最大单次 put 的字节数为 `min(S, COMM_BLOCK_S) * H * D * 2`，其中 `S`、`H` 分别为每个 rank 的序列长度和头数。启动前校验允许单次传输恰好达到 **256 MiB**。如果扫描中的某个用例超限，请减小 `COMM_BLOCK_S`。
 
 #### UDMA Autotune
 

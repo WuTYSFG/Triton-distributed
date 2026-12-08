@@ -12,20 +12,33 @@ Both UDMA and the local self-copy cycle through buffer_num S-block slots per
 sender (two by default). Ready/consumed generations prevent a put from
 overwriting data until every consumer has finished reading the previous
 occupant. Peer staging and synchronization storage therefore do not grow with S.
+UDMA transfers COMM_BLOCK_S rows at a time; the self-copy and consumers move
+each communication block in LOCAL_BLOCK_S-row tiles through UB. Increasing
+COMM_BLOCK_S therefore reduces put/quiet calls without increasing UB usage.
 
 Multi-QP routing across the three interconnect tiers:
-- Intra-node: full mesh, every QP sees the same bandwidth, so blocks
+- Intra-node (机内): full mesh, every QP sees the same bandwidth, so blocks
   round-robin over this tier's active QPs (one by default).
-- Intra-frame inter-node: CLOS fabric with two routes of different
-  bandwidths; QP k is pinned to route k % 2.
-- Inter-frame: a second CLOS fabric, again with two routes of
+- Intra-frame inter-node (框内机间): CLOS fabric with two routes of different
+  bandwidths; QP_NET_LAYERS selects the requested network layer per QP.
+- Inter-frame (框间机间): a second CLOS fabric, again with two routes of
   different (fabric-specific) bandwidths.
+
+Tile env knobs (read at import; also accepted by _prepare_reverse_launch):
+  COMM_BLOCK_S           Rows per UDMA transfer / staging slot (default 512).
+  LOCAL_BLOCK_S          Rows per local MTE load/store tile (default 512).
+                         Only LOCAL_BLOCK_S must be a power of two; the final
+                         local tile is masked at both the block and S bounds.
 
 Env knobs (resolved once per launch):
   QP_NUM                 UDMA queue pairs to create before init (default 2).
                          This is the allocation count for every peer, not
                          the number each tier must use.
-  INTRA_NODE_QP_NUM       Active QPs for tier 0 (default 1).
+  QP_NET_LAYERS          Comma-separated network layers in QP index order.
+                         Supply one 0 or 1 per allocated QP on all ranks;
+                         e.g. QP_NUM=4 QP_NET_LAYERS=0,1,1,0. If unset,
+                         every QP uses LAYER_0.
+  INTRA_NODE_QP_NUM       Active QPs for tier 0 (default QP_NUM).
   INTER_NODE_QP_NUM       Active QPs for tier 1 (default QP_NUM).
   INTER_FRAME_QP_NUM      Active QPs for tier 2 (default QP_NUM).
                          Each tier uses QP IDs [0, its active count), with
@@ -47,11 +60,9 @@ Env knobs (resolved once per launch):
                          defaults scale to the available vector cores.
   INTER_NODE_QP_CHUNK0 / INTER_NODE_QP_CHUNK1
   INTER_FRAME_QP_CHUNK0 / INTER_FRAME_QP_CHUNK1
-                         Per-route bandwidth ratio of the intra-frame /
-                         inter-frame CLOS expressed as an S-block count ratio:
-                         within each window of CHUNK0 + CHUNK1 consecutive
-                         S-blocks the first CHUNK0 ride QP 0's route and the
-                         remaining CHUNK1 ride QP 1's route (default 3:1).
+                         S-block count ratio for the two QPs selected in each
+                         scheduling window (default 3:1). QP_NET_LAYERS
+                         determines which layer each selected QP requests.
 """
 
 import collections
@@ -68,7 +79,12 @@ import triton_dist.language as dl
 from triton_dist.language.extra import libshmem_device
 from triton.runtime import driver
 from triton.language.extra.cann.extension import sub_vec_id, sub_vec_num
-from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
+from utils import (
+    ACLSHMEM_MAX_LOCAL_SIZE,
+    SHMEM_PAGE_SIZE,
+    configure_udma_qps,
+    init_aclshmem,
+)
 
 # Default sweeps match reverse-alltoall-wait-notify.py.
 S_RANGES = (
@@ -79,9 +95,11 @@ S_RANGES = (
 )
 H_LIST = [3, 6, 8, 12, 16, 24, 28, 32, 40, 48, 56]
 D = 128
-COMM_BLOCK_S = 512
+COMM_BLOCK_S = int(os.environ.get("COMM_BLOCK_S", "512"))
+LOCAL_BLOCK_S = int(os.environ.get("LOCAL_BLOCK_S", "512"))
 COMM_BLOCK_D = D
-BUFFER_NUM = 4
+BUFFER_NUM = 8
+MAX_UDMA_PUT_BYTES = 256 * 1024 * 1024
 
 
 def workspace_sizes(
@@ -215,13 +233,10 @@ def _udma_send_tier(
     QP_NUM here is this tier's active count; SHMEM retains the globally
     allocated count internally when locating each peer's queue state.
 
-    QP (route) choice per block: on the two CLOS fabrics QP k is pinned to
-    route k % 2, and each window of QP_CHUNK = QP_CHUNK0 + QP_CHUNK1
-    consecutive S-blocks sends its first QP_CHUNK0 blocks over QP 0's route
-    and its remaining QP_CHUNK1 blocks over QP 1's route, so the per-route
-    traffic ratio equals QP_CHUNK0 : QP_CHUNK1 -- set that ratio to the
-    fabric's measured per-route bandwidth ratio. Successive windows rotate
-    through the QP pairs so all QP_NUM queues stay busy.  QP_CHUNK0 ==
+    Each window sends its first QP_CHUNK0 S-blocks over the first QP of
+    the pair and its remaining QP_CHUNK1 blocks over the second. The host
+    configures each QP's network layer before initialization. Successive
+    windows rotate through the QP pairs so all queues are used. QP_CHUNK0 ==
     QP_CHUNK1 == 1 (the intra-node full-mesh case, where every QP sees the
     same bandwidth) degenerates to a plain round-robin over all QPs.
     """
@@ -253,15 +268,15 @@ def _udma_send_tier(
 
     # Keep all submissions and completion polling for a (peer, QP) on
     # one lane: UDMA's SQ/CQ state is shared per (peer, QP), not per block.
-    for owner_id in range(tier_lane, tier_peers * QP_NUM, TIER_LANES):
-        peer_idx = owner_id // QP_NUM
-        owned_qp = owner_id % QP_NUM
-        for global_id_s in range(0, num_blocks_s):
-            buffer_id = global_id_s % buffer_num
-            generation = global_id_s // buffer_num
-            qp_id = (
-                (global_id_s // QP_CHUNK) * 2 + ((global_id_s % QP_CHUNK) >= QP_CHUNK0)
-            ) % QP_NUM
+    for global_id_s in range(0, num_blocks_s):
+        buffer_id = global_id_s % buffer_num
+        generation = global_id_s // buffer_num
+        qp_id = (
+            (global_id_s // QP_CHUNK) * 2 + ((global_id_s % QP_CHUNK) >= QP_CHUNK0)
+        ) % QP_NUM
+        for owner_id in range(tier_lane, tier_peers * QP_NUM, TIER_LANES):
+            peer_idx = owner_id // QP_NUM
+            owned_qp = owner_id % QP_NUM
             if qp_id == owned_qp:
                 if TIER_ID == 0:
                     # My node's ranks with self skipped.
@@ -312,6 +327,22 @@ def _udma_send_tier(
                     qp_id,
                     transport=libshmem_device.ACLSHMEM_TRANSPORT_UDMA,
                 )
+        for owner_id in range(tier_lane, tier_peers * QP_NUM, TIER_LANES):
+            peer_idx = owner_id // QP_NUM
+            owned_qp = owner_id % QP_NUM
+            if qp_id == owned_qp:
+                if TIER_ID == 0:
+                    # My node's ranks with self skipped.
+                    udma_target_rank = node_lo + peer_idx + (peer_idx >= my_local)
+                elif TIER_ID == 1:
+                    # The frame's other nodes, skipping my own node.
+                    node_off = peer_idx // ranks_per_node
+                    node_off = node_off + (node_off >= my_node_in_frame)
+                    udma_target_rank = (
+                        frame_first_node + node_off
+                    ) * ranks_per_node + peer_idx % ranks_per_node
+                else:
+                    udma_target_rank = peer_idx + (peer_idx >= frame_lo) * frame_span
                 libshmem_device.quiet_lowlevel(
                     udma_target_rank,
                     transport=libshmem_device.ACLSHMEM_TRANSPORT_UDMA,
@@ -346,6 +377,7 @@ def kernel_hccl_reverse_a2a_pipelined(
     stride_cd,
     COMM_BLOCK_S: tl.constexpr,
     COMM_BLOCK_D: tl.constexpr,
+    LOCAL_BLOCK_S: tl.constexpr,
     INTRA_NODE_QP_NUM: tl.constexpr,
     INTER_NODE_QP_NUM: tl.constexpr,
     INTER_FRAME_QP_NUM: tl.constexpr,
@@ -368,6 +400,9 @@ def kernel_hccl_reverse_a2a_pipelined(
       global libshmem_device.barrier_all(), so a task only stalls on the
       exact (block, rank) or (block, task) it actually depends on.
     - Includes dynamic masks for non-aligned S and D dimensions.
+    - UDMA and staging use COMM_BLOCK_S rows, while local loads/stores use
+      LOCAL_BLOCK_S rows. Ready/consumed signals cover the entire communication
+      block, so a staging slot is reused only after all local tiles finish.
     - The vector cores split into three role pools that fill the grid
       exactly (UDMA_CORES + MTE_CORES + CONSUMER_CORES == vector cores):
       UDMA senders, MTE self-copy producers, and consumers.  Sender lanes
@@ -376,9 +411,8 @@ def kernel_hccl_reverse_a2a_pipelined(
       per-tier lane counts resolve from the environment (defaults scale
       to the available vector cores). Inside a node every QP sees
       the same bandwidth, so blocks round-robin over INTRA_NODE_QP_NUM
-      queues; on the two CLOS fabrics QP k is pinned to route k % 2 and each tier's
-      QP_CHUNK0 : QP_CHUNK1 S-block ratio mirrors that fabric's per-route
-      bandwidth ratio (see ``_udma_send_tier``). Each tier uses its own
+      queues; on the two CLOS fabrics each tier's QP_CHUNK0 : QP_CHUNK1
+      ratio weights the QPs in each pair (see ``_udma_send_tier``). Each tier uses its own
       active QP count, independently of the number created before init.
     """
     n_vec = 1
@@ -524,20 +558,6 @@ def kernel_hccl_reverse_a2a_pipelined(
                 h_id = task_idx % H
                 block_id_d = task_idx // H
 
-                # Compute physical offsets and boundary masks
-                offs_s = global_id_s * COMM_BLOCK_S + tl.arange(0, COMM_BLOCK_S)
-                offs_d = block_id_d * COMM_BLOCK_D + tl.arange(0, COMM_BLOCK_D)
-                mask = (offs_s < S)[:, None] & (offs_d < D)[None, :]
-
-                # Load data from local A tensor
-                a_s = rank * S + offs_s
-                a_offs = (
-                    a_s[:, None] * stride_as
-                    + h_id * stride_ah
-                    + offs_d[None, :] * stride_ad
-                )
-                a_data = tl.load(a_ptr + a_offs, mask=mask, other=0.0)
-
                 # Wait until the previous occupant of this double-buffer slot
                 # has been fully consumed (freed) before overwriting it.
                 self_sig_ptr = (
@@ -548,14 +568,29 @@ def kernel_hccl_reverse_a2a_pipelined(
                 token = dl.wait(self_sig_ptr, 1, "gpu", "acquire", waitValue=0)
                 store_ptr = dl.consume_token(peer_mem_ptr, token)
 
-                # Write to local symmetric memory
-                peer_offs_write = (
-                    (rank * buffer_num + buffer_id) * COMM_BLOCK_S * stride_ps
-                    + tl.arange(0, COMM_BLOCK_S)[:, None] * stride_ps
-                    + h_id * stride_ph
-                    + offs_d[None, :]
-                )
-                tl.store(store_ptr + peer_offs_write, a_data, mask=mask)
+                # A staging slot can be much larger than UB. Keep ownership
+                # for the whole communication block, copying one local tile
+                # at a time before publishing the ready flag below.
+                cur_block_s = tl.minimum(COMM_BLOCK_S, S - global_id_s * COMM_BLOCK_S)
+                for local_start_s in range(0, cur_block_s, LOCAL_BLOCK_S):
+                    block_offs_s = local_start_s + tl.arange(0, LOCAL_BLOCK_S)
+                    offs_s = global_id_s * COMM_BLOCK_S + block_offs_s
+                    offs_d = block_id_d * COMM_BLOCK_D + tl.arange(0, COMM_BLOCK_D)
+                    mask = (block_offs_s < cur_block_s)[:, None] & (offs_d < D)[None, :]
+                    a_s = rank * S + offs_s
+                    a_offs = (
+                        a_s[:, None] * stride_as
+                        + h_id * stride_ah
+                        + offs_d[None, :] * stride_ad
+                    )
+                    a_data = tl.load(a_ptr + a_offs, mask=mask, other=0.0)
+                    peer_offs_write = (
+                        (rank * buffer_num + buffer_id) * COMM_BLOCK_S * stride_ps
+                        + block_offs_s[:, None] * stride_ps
+                        + h_id * stride_ph
+                        + offs_d[None, :]
+                    )
+                    tl.store(store_ptr + peer_offs_write, a_data, mask=mask)
             libshmem_device.quiet_lowlevel(
                 transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
             )
@@ -585,10 +620,6 @@ def kernel_hccl_reverse_a2a_pipelined(
                 h_id = tmp % H
                 block_id_d = tmp // H
 
-                # Compute offsets and boundary masks
-                offs_s = global_id_s * COMM_BLOCK_S + tl.arange(0, COMM_BLOCK_S)
-                offs_d = block_id_d * COMM_BLOCK_D + tl.arange(0, COMM_BLOCK_D)
-                mask = (offs_s < S)[:, None] & (offs_d < D)[None, :]
                 if r == rank:
                     self_sig_ptr = (
                         signal_mem_ptr
@@ -596,14 +627,6 @@ def kernel_hccl_reverse_a2a_pipelined(
                         + (buffer_id * tasks_per_block + tmp) * SIG_STRIDE
                     )
                     token = dl.wait(self_sig_ptr, 1, "gpu", "acquire")
-                    load_ptr = dl.consume_token(peer_mem_ptr, token)
-                    peer_offs_read = (
-                        (rank * buffer_num + buffer_id) * COMM_BLOCK_S * stride_ps
-                        + tl.arange(0, COMM_BLOCK_S)[:, None] * stride_ps
-                        + h_id * stride_ph
-                        + offs_d[None, :]
-                    )
-                    peer_data = tl.load(load_ptr + peer_offs_read, mask=mask, other=0.0)
                 else:
                     remote_sig_ptr = (
                         signal_mem_ptr + (buffer_id * rank_size + r) * SIG_STRIDE
@@ -615,23 +638,31 @@ def kernel_hccl_reverse_a2a_pipelined(
                         "acquire",
                         waitValue=global_id_s // buffer_num + 1,
                     )
-                    load_ptr = dl.consume_token(peer_mem_ptr, token)
+                load_ptr = dl.consume_token(peer_mem_ptr, token)
+                # Wait once per communication block, then drain it in tiles
+                # whose UB footprint is independent of COMM_BLOCK_S.
+                cur_block_s = tl.minimum(COMM_BLOCK_S, S - global_id_s * COMM_BLOCK_S)
+                for local_start_s in range(0, cur_block_s, LOCAL_BLOCK_S):
+                    block_offs_s = local_start_s + tl.arange(0, LOCAL_BLOCK_S)
+                    offs_s = global_id_s * COMM_BLOCK_S + block_offs_s
+                    offs_d = block_id_d * COMM_BLOCK_D + tl.arange(0, COMM_BLOCK_D)
+                    mask = (block_offs_s < cur_block_s)[:, None] & (offs_d < D)[None, :]
                     peer_offs_read = (
                         (r * buffer_num + buffer_id) * COMM_BLOCK_S * stride_ps
-                        + tl.arange(0, COMM_BLOCK_S)[:, None] * stride_ps
+                        + block_offs_s[:, None] * stride_ps
                         + h_id * stride_ph
                         + offs_d[None, :]
                     )
                     peer_data = tl.load(load_ptr + peer_offs_read, mask=mask, other=0.0)
 
-                # Transpose and write to local C tensor
-                c_h_idx = r * H + h_id
-                c_offs = (
-                    offs_s[:, None] * stride_cs
-                    + c_h_idx * stride_ch
-                    + offs_d[None, :] * stride_cd
-                )
-                tl.store(c_ptr + c_offs, peer_data, mask=mask)
+                    # Transpose and write to local C tensor.
+                    c_h_idx = r * H + h_id
+                    c_offs = (
+                        offs_s[:, None] * stride_cs
+                        + c_h_idx * stride_ch
+                        + offs_d[None, :] * stride_cd
+                    )
+                    tl.store(c_ptr + c_offs, peer_data, mask=mask)
             libshmem_device.quiet_lowlevel(
                 transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
             )
@@ -673,9 +704,8 @@ def torch_reverse_a2a(tensor, dsp_size, group=None):
     send = send.transpose(1, 0).contiguous()
     recv = torch.empty(send.shape, dtype=send.dtype, device=send.device)
     dist.all_to_all_single(recv, send, group=group)
-    recv = recv.transpose(0, 1).contiguous()
-    return recv
-
+    del send
+    return recv.transpose(0, 1).contiguous()
 
 UDMAConfig = collections.namedtuple(
     "UDMAConfig",
@@ -709,7 +739,7 @@ def _resolve_udma_qp_nums():
         raise ValueError(f"QP_NUM={qp_num} must be >= 1")
     tier_qp_nums = []
     for tier, default in (
-        ("INTRA_NODE", 2),
+        ("INTRA_NODE", qp_num),
         ("INTER_NODE", qp_num),
         ("INTER_FRAME", qp_num),
     ):
@@ -730,8 +760,7 @@ def set_udma_qp_num():
     they do not change the allocation count passed to SHMEM.
     """
     qp_num, _ = _resolve_udma_qp_nums()
-    if ash.aclshmemx_set_qp_num(ash.OpEngineType.UDMA, qp_num) != 0:
-        raise RuntimeError(f"aclshmemx_set_qp_num(UDMA, qp_num={qp_num}) failed")
+    configure_udma_qps(qp_num)
     return qp_num
 
 
@@ -770,16 +799,14 @@ def _resolve_udma_config(rank, rank_size, vec_num):
     peers = _udma_tier_peers(rank, rank_size, ranks_per_node, nodes_per_frame)
 
     # --- Role budget: UDMA + MTE + CONSUMER fills the vector cores exactly.
-    default_copy_cores = max(1, vec_num // 8)
-    default_tier_lanes, extra_tier_lanes = divmod(vec_num - 2 * default_copy_cores, 3)
     lanes = [
-        _env_int(name, default_tier_lanes + (tier < extra_tier_lanes))
+        _env_int(name, 8)
         for tier, name in enumerate(
             ("INTRA_NODE_UDMA_CORES", "INTER_NODE_UDMA_CORES", "INTER_FRAME_UDMA_CORES")
         )
     ]
-    mte_cores = _env_int("MTE_CORES", default_copy_cores)
-    consumer_cores = _env_int("CONSUMER_CORES", default_copy_cores)
+    mte_cores = _env_int("MTE_CORES", 8)
+    consumer_cores = _env_int("CONSUMER_CORES", vec_num - mte_cores - sum(lanes))
     role_sum = sum(lanes) + mte_cores + consumer_cores
     if role_sum != vec_num:
         raise ValueError(
@@ -851,6 +878,7 @@ def _prepare_reverse_launch(
     D,
     COMM_BLOCK_S,
     COMM_BLOCK_D,
+    LOCAL_BLOCK_S=LOCAL_BLOCK_S,
 ):
     """Validate once and return a low-overhead timed launcher.
 
@@ -859,7 +887,21 @@ def _prepare_reverse_launch(
     active QPs, sender lanes, route chunk ratios) resolve from the environment
     here, so the tutorial runner and the event-timing test share one config path;
     ``set_udma_qp_num`` must have run before ``init_aclshmem``.
+    ``COMM_BLOCK_S`` controls UDMA transfer and staging sizes; ``LOCAL_BLOCK_S``
+    independently bounds each producer/consumer tile's UB footprint. Allocate
+    workspaces with the same ``COMM_BLOCK_S`` passed to this launcher.
     """
+    put_bytes = min(COMM_BLOCK_S, S) * H * D * torch.bfloat16.itemsize
+    if rank_size > 1 and put_bytes > MAX_UDMA_PUT_BYTES:
+        raise ValueError(
+            f"UDMA put of {put_bytes} bytes exceeds the 256 MiB limit; reduce COMM_BLOCK_S"
+        )
+    for name, value in (
+        ("LOCAL_BLOCK_S", LOCAL_BLOCK_S),
+        ("COMM_BLOCK_D", COMM_BLOCK_D),
+    ):
+        if value < 1 or value & (value - 1):
+            raise ValueError(f"{name}={value} must be a positive power of two")
     aivectorcore_num = driver.active.utils.get_aivector_core_num()
     cfg = _resolve_udma_config(rank, rank_size, aivectorcore_num)
     consumer_ack_groups = cfg.consumer_cores // math.gcd(rank_size, cfg.consumer_cores)
@@ -894,6 +936,7 @@ def _prepare_reverse_launch(
             C.stride(2),
             COMM_BLOCK_S=COMM_BLOCK_S,
             COMM_BLOCK_D=COMM_BLOCK_D,
+            LOCAL_BLOCK_S=LOCAL_BLOCK_S,
             INTRA_NODE_QP_NUM=cfg.intra_node_qp_num,
             INTER_NODE_QP_NUM=cfg.inter_node_qp_num,
             INTER_FRAME_QP_NUM=cfg.inter_frame_qp_num,
@@ -974,7 +1017,8 @@ def run_reverse_benchmark():
             f"pool={pool_bytes >> 20}MB "
             f"aicore_num={driver.active.utils.get_aicore_num()} "
             f"vector_cores={vec_num} "
-            f"block_s={COMM_BLOCK_S} block_d={COMM_BLOCK_D} "
+            f"comm_block_s={COMM_BLOCK_S} local_block_s={LOCAL_BLOCK_S} "
+            f"block_d={COMM_BLOCK_D} "
             f"buffer_num={BUFFER_NUM} "
             f"qp_num={cfg.qp_num} "
             f"tier_qp_num=intra:{cfg.intra_node_qp_num}"
@@ -1035,6 +1079,7 @@ def run_reverse_benchmark():
                     D,
                     COMM_BLOCK_S,
                     COMM_BLOCK_D,
+                    LOCAL_BLOCK_S=LOCAL_BLOCK_S,
                 )
                 try:
                     signal_mem.fill_(0)

@@ -25,6 +25,45 @@ SHMEM_PAGE_SIZE = 2 * 1024 * 1024
 ACLSHMEM_MAX_LOCAL_SIZE = 40 * 1024 * 1024 * 1024
 
 
+def configure_udma_qps(qp_num):
+    """Allocate queues before SHMEM init and request layer 0 for each QP by default."""
+    select = os.environ.get("QP_SET_NET_LAYER", "0").strip()
+    if select not in ("0", "1"):
+        raise ValueError(f"QP_SET_NET_LAYER={select!r} must be 0 or 1")
+    raw = os.environ.get("QP_NET_LAYERS")
+    if select == "0":
+        layers = ()
+    elif raw is not None:
+        values = [value.strip() for value in raw.split(",")]
+        if len(values) != qp_num or any(value not in ("0", "1") for value in values):
+            raise ValueError(
+                f"QP_NET_LAYERS={raw!r} must contain {qp_num} comma-separated values (0 or 1)"
+            )
+        layers = tuple(map(int, values))
+    else:
+        layers = (0,) * qp_num
+
+    engine = ash.OpEngineType.UDMA
+    if ash.aclshmemx_set_qp_num(engine, qp_num) != 0:
+        raise RuntimeError(f"aclshmemx_set_qp_num(UDMA, qp_num={qp_num}) failed")
+    if not layers:
+        return "SHMEM default"
+    set_layer = getattr(ash, "aclshmemx_set_qp_net_layer", None)
+    if set_layer is None:
+        raise RuntimeError(
+            "SHMEM lacks aclshmemx_set_qp_net_layer; set QP_SET_NET_LAYER=0 to skip layer selection"
+        )
+    for index, layer in enumerate(layers):
+        status = set_layer(
+            engine, index, ash.NetLayer.LAYER_1 if layer else ash.NetLayer.LAYER_0
+        )
+        if status != 0:
+            raise RuntimeError(
+                f"aclshmemx_set_qp_net_layer(UDMA, qp_idx={index}, layer={layer}) failed: {status}"
+            )
+    return f"requested layers={layers}"
+
+
 def _get_ash_ip_port():
     ash_port = os.environ.get("ASH_MASTER_PORT", "8666")
     # Explicit ASH_MASTER_ADDR override first, else torchrun's MASTER_ADDR.

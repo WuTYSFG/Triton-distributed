@@ -1,998 +1,954 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Ascend UDMA MoE Dispatch implementation and correctness check.
+"""Ascend UDMA MoE dispatch using one resident single kernel.
 
-The candidate starts from the same ``mlp_input + scatter_index`` boundary as the
-Torch/HCCL golden.  A Triton pack kernel materializes the stable expert-routed
-sequence without a Torch ``repeat`` or indexed assignment.  Direct exchange
-batches non-blocking expert-bucket puts from one physical core per peer and
-lands in final expert-major order. Small and medium payloads use one-shot pack
-then UDMA; large payloads use an adaptive destination-major half-wave pipeline.
-The selector depends only on input shapes and dtype, and therefore adds no
-device synchronization or input-derived planning kernel. Performance timing is
-provided by ``python/triton_dist/test/ascend/moe-dispatch-udma.py``.
+The candidate starts from ``mlp_input + scatter_index`` and local send/receive
+counts, matching the Torch/HCCL reference. The single kernel builds metadata,
+gathers tokens into bounded sender rings, sends peer tiles with readiness
+signals, and restores expert-major/source-major output. Self traffic copies
+straight to output. Reusable workspace belongs to one ordered stream.
 
-This file is independent from the MTE baseline.  Selecting UDMA here is a source
-fact; whether a particular 950 software stack carries it over URMA must be
-established from target-machine build/runtime/profiler evidence.
+The kernel, workspace lifecycle and task helpers are defined in this file.
+MOE_STAGE_DEPTH bounds receive tiles per source independently of each
+sender ring. MOE_SEND_WINDOW bounds in-flight puts per sender. By default,
+use two slots when senders share routes and the ring allows it, otherwise one.
+Senders quiet each used (peer, QP) once per window before releasing
+its ring slots. Ready/free signals carry epochs and tile sequence numbers;
+receive consumers interleave sources when stage slots are not reused.
+MOE_COMM_TILE_ROWS (formerly MOE_TILE_ROWS) sizes each GM-to-GM put. Local
+gather and restore use MOE_LOCAL_TILE_ROWS x MOE_LOCAL_TILE_COLS blocks.
+Set QP_NUM before calling init_dispatch_shmem. Ranks are node-major, with
+MOE_RANKS_PER_NODE defaulting to LOCAL_WORLD_SIZE and NODES_PER_FRAME to
+the entire job. INTRA_NODE, INTER_NODE and INTER_FRAME each accept _QP_NUM
+and _UDMA_CORES overrides. MOE_PACKER_CORES sets the number of packer cores
+(default 16). CONSUMER_CORES defaults to the remaining vector cores.
+Intra-node tiles round-robin. The two
+other tiers use _QP_CHUNK0 and _QP_CHUNK1 tiles per route window (default 3:1).
+Within each weighted window the two groups use even and odd QPs respectively;
+successive windows rotate within each group. Peers start at different phases
+so short MoE flows do not all use QP 0. A tile is one put on one QP.
+As in reverse-all2all, every QP requests layer 0 by default. Set QP_NET_LAYERS
+to one layer per QP (e.g. 0,1 for two QPs), or set QP_SET_NET_LAYER=0 to
+leave layer selection to SHMEM. Cross-domain traffic always
+uses reachable CLOS links; a QP group is not a guarantee of a physical link.
+As in reverse-all2all-udma, the epoch/slot acknowledgements use remote scalar
+stores, so participating peers need SHMEM peer-addressable signal memory.
+Use identical settings on all ranks.
+Each dispatch builds its (peer, QP) sender table inside the timed kernel.
+Only launch configuration and reusable workspace allocation precede timing.
+Run the standalone Torch/HCCL accuracy check with the default QP configuration:
+    torchrun --standalone --nproc-per-node=4 tutorials/ascend/moe-dispatch-udma.py
+For input sweeps and NPU event timing, use
+``python/triton_dist/test/ascend/moe-dispatch-udma.py``.
 """
 
-import math
 import os
-import random
-import torch
-import torch_npu
+
 import shmem as ash
+import torch
 import torch.distributed as dist
+import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
-from triton_dist.language.extra import libshmem_device
+import triton_dist.language as dl
 from triton.runtime import driver
-from triton.language.extra.cann.extension import sub_vec_id, sub_vec_num
-from utils import ACLSHMEM_MAX_LOCAL_SIZE, SHMEM_PAGE_SIZE, init_aclshmem
+from triton.language.extra.cann.extension import sync_block_all
+from triton_dist.language.extra import libshmem_device as sh
+
+from utils import SHMEM_PAGE_SIZE, configure_udma_qps, init_aclshmem
 
 
-GREEN = "\033[92m"
-RED = "\033[91m"
-RESET = "\033[0m"
-BOLD = "\033[1m"
-
-# Shape sweep: N (tokens) x topk x num_local_experts x hidden_size; ep_size = world_size.
-_DEFAULT_N_LIST = (
-    list(range(2040, 2049))
-    + list(range(4088, 4097))
-    + list(range(8184, 8193))
-    + list(range(16376, 16385))
-    + list(range(32760, 32769))
-)
-N_LIST = [
-    int(x)
-    for x in os.environ.get(
-        "MOE_N_LIST", ",".join(str(x) for x in _DEFAULT_N_LIST)
-    ).split(",")
-    if x
-]
-TOPK_LIST = [int(x) for x in os.environ.get("MOE_TOPK_LIST", "8").split(",") if x]
-NUM_LOCAL_EXPERTS_LIST = [
-    int(x) for x in os.environ.get("MOE_NLE_LIST", "40,160").split(",") if x
-]
-ROUTE_MODES = [
-    x.strip()
-    for x in os.environ.get("MOE_ROUTE_MODES", "random").split(",")
-    if x.strip()
-]
-HIDDEN_SIZE_LIST = [int(x) for x in os.environ.get("MOE_D", "1536").split(",") if x]
-ROUTE_SEED = int(os.environ.get("MOE_ROUTE_SEED", "2026"))
-PACK_BLOCK_N = int(os.environ.get("MOE_PACK_BLOCK_N", "16"))
-PACK_BLOCK_D_CONFIG = os.environ.get("MOE_PACK_BLOCK_D", "auto").strip().lower()
+# 256-byte spacing covers the cache-line size of the target Ascend950.
+SLOT = tl.constexpr(32)  # int64 words
+TILE = int(os.environ.get("MOE_COMM_TILE_ROWS", os.environ.get("MOE_TILE_ROWS", "128")))
+LOCAL_ROWS = int(os.environ.get("MOE_LOCAL_TILE_ROWS", "16"))
+LOCAL_COLS = int(os.environ.get("MOE_LOCAL_TILE_COLS", "2048"))
+DEPTH = int(os.environ.get("MOE_RING_DEPTH", "2"))
+STAGE_DEPTH = int(os.environ.get("MOE_STAGE_DEPTH", "64"))
+if min(TILE, DEPTH, STAGE_DEPTH) < 1:
+    raise ValueError("communication tile, ring depth and stage depth must be positive")
 
 
-def symmetric_memory_size(ep_size: int) -> int:
-    """Return the aligned ACLSHMEM heap capacity the sweep needs.
-
-    The receive workspace holds, per source rank, the tokens this rank
-    receives from it.  Under the default uniform-random routing the
-    per-source count is binomial with mean N * topk / ep_size; mean plus six
-    sigma covers the maximum over all ep_size**2 (dest, source) pairs.
-    Adversarial routings ("hot", "skewed") exceed that by design -- size
-    those runs with the MOE_ASH_SIZE_GB override.
-    """
-    tokens = max(N_LIST) * max(TOPK_LIST)
-    mean = tokens / ep_size
-    sigma = math.sqrt(max(1.0, mean * (1.0 - 1.0 / ep_size)))
-    per_source = math.ceil(mean + 6.0 * sigma) + 1
-    # bf16 output_base plus one int64 recv_offsets entry per expert.
-    output_bytes = ep_size * per_source * max(HIDDEN_SIZE_LIST) * 2
-    recv_offsets_bytes = max(NUM_LOCAL_EXPERTS_LIST) * ep_size * 8
-    required = output_bytes + recv_offsets_bytes
-    return -(-required // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
+TIERS = ("INTRA_NODE", "INTER_NODE", "INTER_FRAME")
+_allocated_qps = 1
 
 
-def ash_pool_bytes(ep_size: int) -> int:
-    """Symmetric heap: MOE_ASH_SIZE_GB override, else the sweep requirement."""
-    override = os.environ.get("MOE_ASH_SIZE_GB")
-    pool_bytes = (
-        int(override) * 1024 * 1024 * 1024
-        if override is not None
-        else symmetric_memory_size(ep_size)
+def _tier_qps(allocated):
+    active = tuple(
+        int(os.environ.get(f"{tier}_QP_NUM", default))
+        for tier, default in zip(TIERS, (min(2, allocated), allocated, allocated))
     )
-    if pool_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
-        raise ValueError(
-            f"symmetric heap of {pool_bytes / 2**30:.2f} GB exceeds the "
-            "40 GB ACLSHMEM_MAX_LOCAL_SIZE cap; shrink the sweep or lower "
-            "the MOE_ASH_SIZE_GB override"
+    if not all(1 <= count <= allocated for count in active):
+        raise ValueError("each tier needs 1 <= active QPs <= QP_NUM")
+    return active
+
+
+def init_dispatch_shmem(rank, world_size, heap_bytes):
+    """Allocate QP_NUM queues per peer before the collective SHMEM initialization."""
+    global _allocated_qps
+    allocated = int(os.environ.get("QP_NUM", 2))
+    active = _tier_qps(allocated)
+    layer_mode = configure_udma_qps(allocated)
+    init_aclshmem(rank, world_size, heap_bytes, ash.OpEngineType.UDMA)
+    _allocated_qps = allocated
+    if rank == 0:
+        print(
+            f"UDMA QP_NUM={allocated} active_qps(intra,node,frame)={active} "
+            f"net_layer={layer_mode}",
+            flush=True,
         )
-    return pool_bytes
-STRATEGY_OVERRIDE = os.environ.get("MOE_DISPATCH_STRATEGY", "auto").strip().lower()
-WAVE_REMOTE_BYTES_THRESHOLD = 256 * 1024 * 1024
-WAVE_FIRST_NUM = 1
-WAVE_FIRST_DEN = 2
-INVERSE_WAVE_CONTEXT = None
 
 
-def _resolve_pack_block_d(config, hidden_size):
-    """Resolve the fixed tile or the first data-driven hidden-size policy."""
-    if hidden_size <= 0:
-        raise ValueError(f"MOE_D must be > 0, got {hidden_size}")
-    if config == "auto":
-        # Keep one D tile for common hidden sizes without exceeding the
-        # BLOCK_D=2048 candidate validated at D=1536.  The lower bound avoids
-        # introducing unmeasured tiny vector tiles in the boundary sweep.
-        next_power_of_two = 1 << (hidden_size - 1).bit_length()
-        return min(2048, max(128, next_power_of_two))
-    try:
-        block_d = int(config)
-    except ValueError as error:
-        raise ValueError(
-            "MOE_PACK_BLOCK_D must be 'auto' or a positive power of two, "
-            f"got {config!r}"
-        ) from error
-    if block_d <= 0 or block_d & (block_d - 1):
-        raise ValueError(
-            "MOE_PACK_BLOCK_D must be 'auto' or a positive power of two, "
-            f"got {config!r}"
+def _sender_config(world_size, cores):
+    """Size the grid and workspace using rank-independent bounds, including partial frames."""
+    qps = _tier_qps(_allocated_qps)
+    local = int(
+        os.environ.get(
+            "MOE_RANKS_PER_NODE", os.environ.get("LOCAL_WORLD_SIZE", world_size)
         )
-    return block_d
-
-
-if PACK_BLOCK_N <= 0 or PACK_BLOCK_N & (PACK_BLOCK_N - 1):
-    raise ValueError(
-        "MOE_PACK_BLOCK_N must be a positive power of two, " f"got {PACK_BLOCK_N}"
     )
-if STRATEGY_OVERRIDE not in {"auto", "serial", "wave"}:
-    raise ValueError(
-        "MOE_DISPATCH_STRATEGY must be auto, serial, or wave, "
-        f"got {STRATEGY_OVERRIDE!r}"
+    if world_size % local:
+        raise ValueError("ranks per node must divide world size")
+    nodes_per_frame = int(os.environ.get("NODES_PER_FRAME", world_size // local))
+    frame = min(world_size, local * nodes_per_frame)
+    peers = (local - 1, frame - local, world_size - (world_size % frame or frame))
+    pairs = [count * queues for count, queues in zip(peers, qps)]
+    lanes = tuple(int(os.environ.get(f"{tier}_UDMA_CORES", 8)) for tier in TIERS)
+    for tier, count, workers in zip(TIERS, peers, lanes):
+        if workers < 0 or (count and workers == 0):
+            raise ValueError(f"{tier}_UDMA_CORES={workers} cannot serve {count} peers")
+    packers = int(os.environ.get("MOE_PACKER_CORES", 16))
+    owners = sum(lanes)
+    receivers = int(os.environ.get("CONSUMER_CORES", cores - owners - packers))
+    if min(owners, packers, receivers) < 1 or owners + packers + receivers != cores:
+        raise ValueError(
+            f"tier senders {lanes}, MOE_PACKER_CORES={packers}, CONSUMER_CORES={receivers} "
+            f"must leave each role a core and sum to {cores} vector cores"
+        )
+    chunks = [(1, 1)]
+    for tier in TIERS[1:]:
+        weights = tuple(
+            int(os.environ.get(f"{tier}_QP_CHUNK{route}", default))
+            for route, default in enumerate((3, 1))
+        )
+        if min(weights) < 0 or sum(weights) == 0:
+            raise ValueError(
+                f"{tier} QP chunk weights must be nonnegative with positive sum"
+            )
+        chunks.append(weights)
+    width = max(
+        1, *(triton.cdiv(pairs[tier], lanes[tier]) for tier in range(3) if lanes[tier])
+    )
+    return lanes, packers, local, frame, qps, tuple(chunks), width
+
+
+def prepare_context(n, k, d, r, e, cap, local_rank, device):
+    """Allocate the reusable workspace for the single resident kernel."""
+    if TILE * d * 2 > 256 * 1024 * 1024:
+        raise ValueError("communication tile exceeds UDMA request limit")
+    block_d = min(LOCAL_COLS, triton.next_power_of_2(d))
+    # if LOCAL_ROWS > 128 or LOCAL_ROWS * block_d > 32768:
+    #     raise ValueError('local tile exceeds the dispatch UB budget (max 128 rows and 32768 elements)')
+    cores = driver.active.utils.get_aivector_core_num()
+    lanes, producers, local, frame, qps, chunks, width = _sender_config(r, cores)
+    owners = sum(lanes)
+    send_window = int(
+        os.environ.get("MOE_SEND_WINDOW", min(2, DEPTH) if width > 1 else 1)
+    )
+    if not 1 <= send_window <= DEPTH:
+        raise ValueError("MOE_SEND_WINDOW must be between 1 and MOE_RING_DEPTH")
+    c = dict(
+        cap=cap,
+        cores=cores,
+        owners=owners,
+        producers=producers,
+        send_window=send_window,
+        epoch=0,
+        symmetric=[],
+        routes=torch.empty((owners, width, 5), dtype=torch.int32, device=device),
+        lanes=lanes,
+        qps=qps,
+        chunks=chunks,
+        block_d=block_d,
+        ranks_per_node=local,
+        ranks_per_frame=frame,
     )
 
+    def sym(shape, dtype):
+        t = ash.aclshmem_create_tensor(shape, dtype=dtype, device_id=local_rank)
+        c["symmetric"].append(t)
+        return t
 
-def select_dispatch_strategy(n, d, topk, element_size, rank_size, full_range=True):
-    """Select half-wave only after its estimated remote bytes amortize overhead."""
-    if STRATEGY_OVERRIDE != "auto":
-        selected = STRATEGY_OVERRIDE
-    else:
-        remote_bytes = n * topk * d * element_size * (rank_size - 1) // rank_size
-        selected = "wave" if remote_bytes >= WAVE_REMOTE_BYTES_THRESHOLD else "serial"
-    if selected == "wave" and not full_range:
-        return "serial"
-    return selected
+    tiles = triton.cdiv(cap, TILE)
+    c["stage_depth"] = min(STAGE_DEPTH, tiles)
+    c["stage"] = sym([r * c["stage_depth"] * TILE * d], torch.bfloat16)
+    signals = r + 2 * r * c["stage_depth"] + (max(producers, owners) + owners) * DEPTH
+    c["flags"] = sym([signals * SLOT.value], torch.int64)
+    c["flags"].zero_()
+    c["send"] = torch.empty(r * e, dtype=torch.int64, device=device)
+    c["final"] = torch.empty_like(c["send"])
+    c["totals"] = torch.empty(2 * r + e, dtype=torch.int64, device=device)
+    c["prefix"] = torch.empty(r * (e + 1), dtype=torch.int64, device=device)
+    c["inverse"] = torch.empty(n * k, dtype=torch.int32, device=device)
+    c["ring"] = torch.empty(
+        (owners * DEPTH * TILE * d,), dtype=torch.bfloat16, device=device
+    )
+    c["receive_tile_offsets"] = torch.empty(
+        r * (tiles + 1), dtype=torch.int32, device=device
+    )
+    # At most ceil(source_rows/T) + E - 1 expert/tile intersections.
+    c["receive_tasks"] = torch.empty(
+        (r * (tiles + e) * 3,), dtype=torch.int64, device=device
+    )
+    c["receive_task_counts"] = torch.empty((r,), dtype=torch.int32, device=device)
+    torch.npu.synchronize()
+    return c
 
 
-def prepare_inverse_wave_context(total_branches, device):
-    """Allocate data-independent reusable workspace and stream events."""
-    return {
-        "inverse": torch.empty(total_branches, dtype=torch.int32, device=device),
-        # [bucket, count], derived by the timed metadata kernel.
-        "heavy_bucket": torch.empty(2, dtype=torch.int32, device=device),
-        "pack_stream": torch.npu.Stream(device=device),
-        "comm_stream": torch.npu.Stream(device=device),
-        "start": torch.npu.Event(),
-        "metadata_ready": torch.npu.Event(),
-        "pack_ready": [torch.npu.Event(), torch.npu.Event()],
-        "comm_done": torch.npu.Event(),
-    }
+def free_context(c):
+    torch.npu.synchronize()
+    for t in reversed(c["symmetric"]):
+        ash.aclshmem_free_tensor(t)
 
 
 @triton.jit
-def kernel_dispatch_pack(
-    mlp_input_ptr,
-    scatter_index_ptr,
-    dispatched_input_ptr,
-    N: tl.constexpr,
-    D: tl.constexpr,
-    TOPK: tl.constexpr,
-    TOKEN_OFFSET: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_D: tl.constexpr,
+def _segment_plan(
+    counts,
+    incoming,
+    send,
+    final,
+    prefix,
+    totals,
+    worker,
+    WORKERS: tl.constexpr,
+    R: tl.constexpr,
+    E: tl.constexpr,
+    RB: tl.constexpr,
+    EB: tl.constexpr,
 ):
-    """Fast no-drop pack for contiguous tensors.
+    es = tl.arange(0, EB)
+    rs = tl.arange(0, RB)
+    for peer in range(worker, R, WORKERS):
+        values = tl.load(counts + peer * E + es, es < E, 0).to(tl.int64)
+        inclusive = tl.cumsum(values, 0)
+        tl.store(send + peer * E + es, inclusive - values, es < E)
+        tl.store(totals + peer, tl.sum(values, 0))
+        values = tl.load(incoming + peer * E + es, es < E, 0).to(tl.int64)
+        inclusive = tl.cumsum(values, 0)
+        tl.store(prefix + peer * (E + 1) + es, inclusive - values, es < E)
+        tl.store(prefix + peer * (E + 1) + E, tl.sum(values, 0))
+        tl.store(totals + R + peer, tl.sum(values, 0))
+    for expert in range(worker, E, WORKERS):
+        values = tl.load(incoming + rs * E + expert, rs < R, 0).to(tl.int64)
+        inclusive = tl.cumsum(values, 0)
+        tl.store(final + rs * E + expert, inclusive - values, rs < R)
+        tl.store(totals + 2 * R + expert, tl.sum(values, 0))
 
-    The current Dispatch contract makes ``scatter_index`` a permutation of
-    ``[0, N * TOPK)``.  Making the shape constants and using direct contiguous
-    offsets lets the Ascend backend lower the long row stores through the same
-    efficient path measured by the standalone pack benchmark.
-    """
-    pid = tl.program_id(0)
-    d_blocks = tl.cdiv(D, BLOCK_D)
-    block_n = pid // d_blocks
-    block_d = pid % d_blocks
-    ns = TOKEN_OFFSET + block_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    ds = block_d * BLOCK_D + tl.arange(0, BLOCK_D)
-    mask = (ns[:, None] < N) & (ds[None, :] < D)
-    data = tl.load(
-        mlp_input_ptr + ns[:, None] * D + ds[None, :],
-        mask=mask,
-        other=0.0,
-    )
-    for k in range(TOPK):
-        dst_row = tl.load(
-            scatter_index_ptr + ns * TOPK + k,
-            mask=ns < N,
-            other=0,
+
+@triton.jit
+def _finish_plan(
+    send,
+    final,
+    totals,
+    worker,
+    WORKERS: tl.constexpr,
+    R: tl.constexpr,
+    E: tl.constexpr,
+    RB: tl.constexpr,
+    EB: tl.constexpr,
+):
+    rs = tl.arange(0, RB)
+    es = tl.arange(0, EB)
+    sv = tl.load(totals + rs, rs < R, 0)
+    ev = tl.load(totals + 2 * R + es, es < E, 0)
+    for peer in range(worker, R, WORKERS):
+        base = tl.sum(tl.where(rs < peer, sv, 0), 0)
+        ptr = send + peer * E + es
+        tl.store(ptr, tl.load(ptr, es < E, 0) + base, es < E)
+    for expert in range(worker, E, WORKERS):
+        base = tl.sum(tl.where(es < expert, ev, 0), 0)
+        ptr = final + rs * E + expert
+        tl.store(ptr, tl.load(ptr, rs < R, 0) + base, rs < R)
+
+
+def advance_epoch(c):
+    c["epoch"] += 1
+    if c["epoch"] >= 2**31:
+        raise OverflowError("recreate dispatch workspace before epoch overflow")
+    return c["epoch"]
+
+
+@triton.jit
+def build_receive_tasks(
+    prefix,
+    tasks,
+    task_counts,
+    tile_offsets,
+    worker,
+    W: tl.constexpr,
+    R: tl.constexpr,
+    E: tl.constexpr,
+    MT: tl.constexpr,
+    T: tl.constexpr,
+    EB: tl.constexpr,
+):
+    experts = tl.arange(0, EB)
+    for source in range(worker, R, W):
+        begin = tl.load(prefix + source * (E + 1) + experts, experts < E, 0)
+        end = tl.load(prefix + source * (E + 1) + experts + 1, experts < E, 0)
+        parts = tl.where(
+            (experts < E) & (end > begin), tl.cdiv(begin % T + end - begin, T), 0
         )
+        offsets = tl.cumsum(parts, 0) - parts
+        tl.store(task_counts + source, tl.sum(parts, 0).to(tl.int32))
+        for part in range(tl.max(parts, 0)):
+            active = part < parts
+            q = tl.maximum(begin, (begin // T + part) * T)
+            qend = tl.minimum(end, (begin // T + part + 1) * T)
+            entry = tasks + (source * (MT + E) + offsets + part) * 3
+            tl.store(entry, q, active)
+            tl.store(entry + 1, qend - q, active)
+            tl.store(entry + 2, experts, active)
+            # Tasks are ordered by q. Exactly one task begins each nonempty tile.
+            tl.store(
+                tile_offsets + source * (MT + 1) + q // T,
+                (offsets + part).to(tl.int32),
+                active & (q % T == 0),
+            )
+        rows = tl.load(prefix + source * (E + 1) + E)
         tl.store(
-            dispatched_input_ptr + dst_row[:, None] * D + ds[None, :],
-            data,
-            mask=mask,
+            tile_offsets + source * (MT + 1) + tl.cdiv(rows, T),
+            tl.sum(parts, 0).to(tl.int32),
         )
 
 
 @triton.jit
-def kernel_dispatch_pack_dynamic(
-    mlp_input_ptr,
-    scatter_index_ptr,
-    dispatched_input_ptr,
-    N,
-    D,
-    topk,
-    start_idx,
-    end_idx,
-    stride_input_n,
-    stride_input_d,
-    stride_si_n,
-    stride_si_k,
-    stride_dispatch_n,
-    stride_dispatch_d,
-    BLOCK_N: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    """Generic pack fallback for sliced or non-contiguous layouts.
-
-    ``scatter_index[t, k]`` is the final row of branch ``(t, k)`` in the
-    stable expert-routed sequence.  Each valid destination row is unique, so
-    the pack is a disjoint gather/scatter with no atomics or host data movement.
-    """
-    pid = tl.program_id(0)
-    d_blocks = tl.cdiv(D, BLOCK_D)
-    block_n = pid // d_blocks
-    block_d = pid % d_blocks
-    ns = block_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    ds = block_d * BLOCK_D + tl.arange(0, BLOCK_D)
-    nmask = ns < N
-    dmask = ds < D
-    src = ns[:, None] * stride_input_n + ds[None, :] * stride_input_d
-    data = tl.load(
-        mlp_input_ptr + src,
-        mask=nmask[:, None] & dmask[None, :],
-        other=0.0,
-    )
-    for k in range(topk):
-        dst_row = tl.load(
-            scatter_index_ptr + ns * stride_si_n + k * stride_si_k,
-            mask=nmask,
-            other=-1,
-        )
-        valid = nmask & (dst_row >= start_idx) & (dst_row < end_idx)
-        local_dst_row = dst_row - start_idx
-        dst = (
-            local_dst_row[:, None] * stride_dispatch_n + ds[None, :] * stride_dispatch_d
-        )
-        tl.store(
-            dispatched_input_ptr + dst,
-            data,
-            mask=valid[:, None] & dmask[None, :],
-        )
-
-
-@triton.jit
-def kernel_dispatch_inverse_wave_plan(
-    scatter_index_ptr,
-    inverse_ptr,
-    TOTAL_BRANCHES: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """Invert the public no-drop permutation without atomics."""
-    branch = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    valid = branch < TOTAL_BRANCHES
-    row = tl.load(scatter_index_ptr + branch, mask=valid, other=0)
-    tl.store(inverse_ptr + row, branch, mask=valid)
-
-
-@triton.jit
-def kernel_dispatch_pack_wave_inverse_adaptive(
-    input_ptr,
-    inverse_ptr,
-    splits_ptr,
-    send_offsets_ptr,
-    heavy_bucket_ptr,
-    packed_ptr,
+def copy_receive_task(
+    stage,
+    output,
+    prefix,
+    final,
+    source,
+    q,
+    rows,
+    expert,
+    E: tl.constexpr,
+    B: tl.constexpr,
+    T: tl.constexpr,
     D: tl.constexpr,
-    TOPK: tl.constexpr,
-    NUM_BUCKETS: tl.constexpr,
-    FIRST_NUM: tl.constexpr,
-    FIRST_DEN: tl.constexpr,
-    WAVE: tl.constexpr,
-    BASE_WORKERS: tl.constexpr,
-    HEAVY_WORKERS: tl.constexpr,
-    TIER8_MAX_ROWS: tl.constexpr,
-    TIER32_MAX_ROWS: tl.constexpr,
-    TIER64_MAX_ROWS: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_D: tl.constexpr,
+    BM: tl.constexpr,
+    BD: tl.constexpr,
 ):
-    """Give the largest bucket 8/32/64/128 workers based on its bytes."""
-    bucket_slot = tl.program_id(0)
-    worker_slot = tl.program_id(1)
-    d_block = tl.program_id(2)
-    helper = bucket_slot >= NUM_BUCKETS
-    heavy_bucket = tl.load(heavy_bucket_ptr)
-    heavy_count = tl.load(heavy_bucket_ptr + 1)
-    if helper:
-        helper_group = bucket_slot - NUM_BUCKETS
-        worker = BASE_WORKERS + helper_group * BASE_WORKERS + worker_slot
-        bucket = heavy_bucket
-    else:
-        worker = worker_slot
-        bucket = bucket_slot
-
-    count = tl.load(splits_ptr + bucket)
-    begin = tl.load(send_offsets_ptr + bucket)
-    first = count * FIRST_NUM // FIRST_DEN
-    if WAVE == 0:
-        wave_begin = 0
-        wave_end = first
-    else:
-        wave_begin = first
-        wave_end = count
-    ds = d_block * BLOCK_D + tl.arange(0, BLOCK_D)
-    if bucket != heavy_bucket:
-        for row_begin in range(
-            wave_begin + worker * BLOCK_N,
-            wave_end,
-            BASE_WORKERS * BLOCK_N,
-        ):
-            local_rows = row_begin + tl.arange(0, BLOCK_N)
-            row_valid = local_rows < wave_end
-            rows = begin + local_rows
-            branch = tl.load(inverse_ptr + rows, mask=row_valid, other=0)
-            token = branch // TOPK
-            mask = row_valid[:, None] & (ds[None, :] < D)
+    dst = (
+        tl.load(final + source * E + expert)
+        + q
+        - tl.load(prefix + source * (E + 1) + expert)
+    )
+    for begin in range(0, rows, BM):
+        rr = begin + tl.arange(0, BM)
+        for db in range(tl.cdiv(D, BD)):
+            cols = db * BD + tl.arange(0, BD)
+            mask = (rr[:, None] < rows) & (cols[None, :] < D)
+            # Widen before the D stride, including source-major stage offsets.
+            stage_row = (source.to(tl.int64) * B + q // T % B) * T + q % T
             data = tl.load(
-                input_ptr + token[:, None] * D + ds[None, :],
-                mask=mask,
-                other=0,
+                stage + (stage_row + rr[:, None]) * D + cols[None, :], mask, 0
             )
-            tl.store(packed_ptr + rows[:, None] * D + ds[None, :], data, mask=mask)
-    elif heavy_count <= TIER8_MAX_ROWS:
-        if worker < BASE_WORKERS:
-            for row_begin in range(
-                wave_begin + worker * BLOCK_N,
-                wave_end,
-                BASE_WORKERS * BLOCK_N,
-            ):
-                local_rows = row_begin + tl.arange(0, BLOCK_N)
-                row_valid = local_rows < wave_end
-                rows = begin + local_rows
-                branch = tl.load(inverse_ptr + rows, mask=row_valid, other=0)
-                token = branch // TOPK
-                mask = row_valid[:, None] & (ds[None, :] < D)
-                data = tl.load(
-                    input_ptr + token[:, None] * D + ds[None, :],
-                    mask=mask,
-                    other=0,
-                )
-                tl.store(packed_ptr + rows[:, None] * D + ds[None, :], data, mask=mask)
-    elif heavy_count <= TIER32_MAX_ROWS:
-        if worker < 32:
-            for row_begin in range(
-                wave_begin + worker * BLOCK_N,
-                wave_end,
-                32 * BLOCK_N,
-            ):
-                local_rows = row_begin + tl.arange(0, BLOCK_N)
-                row_valid = local_rows < wave_end
-                rows = begin + local_rows
-                branch = tl.load(inverse_ptr + rows, mask=row_valid, other=0)
-                token = branch // TOPK
-                mask = row_valid[:, None] & (ds[None, :] < D)
-                data = tl.load(
-                    input_ptr + token[:, None] * D + ds[None, :],
-                    mask=mask,
-                    other=0,
-                )
-                tl.store(packed_ptr + rows[:, None] * D + ds[None, :], data, mask=mask)
-    elif heavy_count <= TIER64_MAX_ROWS:
-        if worker < 64:
-            for row_begin in range(
-                wave_begin + worker * BLOCK_N,
-                wave_end,
-                64 * BLOCK_N,
-            ):
-                local_rows = row_begin + tl.arange(0, BLOCK_N)
-                row_valid = local_rows < wave_end
-                rows = begin + local_rows
-                branch = tl.load(inverse_ptr + rows, mask=row_valid, other=0)
-                token = branch // TOPK
-                mask = row_valid[:, None] & (ds[None, :] < D)
-                data = tl.load(
-                    input_ptr + token[:, None] * D + ds[None, :],
-                    mask=mask,
-                    other=0,
-                )
-                tl.store(packed_ptr + rows[:, None] * D + ds[None, :], data, mask=mask)
-    else:
-        if worker < HEAVY_WORKERS:
-            for row_begin in range(
-                wave_begin + worker * BLOCK_N,
-                wave_end,
-                HEAVY_WORKERS * BLOCK_N,
-            ):
-                local_rows = row_begin + tl.arange(0, BLOCK_N)
-                row_valid = local_rows < wave_end
-                rows = begin + local_rows
-                branch = tl.load(inverse_ptr + rows, mask=row_valid, other=0)
-                token = branch // TOPK
-                mask = row_valid[:, None] & (ds[None, :] < D)
-                data = tl.load(
-                    input_ptr + token[:, None] * D + ds[None, :],
-                    mask=mask,
-                    other=0,
-                )
-                tl.store(packed_ptr + rows[:, None] * D + ds[None, :], data, mask=mask)
+            tl.store(output + (dst + rr[:, None]) * D + cols[None, :], data, mask)
 
 
 @triton.jit
-def kernel_prepare_local_dispatch_metadata(
-    a2a_splits_ptr,
-    splits_ptr,
-    send_offsets_ptr,
-    publish_recv_offsets_ptr,
-    heavy_bucket_ptr,
-    R: tl.constexpr,
-    E: tl.constexpr,
-    META_SIZE: tl.constexpr,
-    SELECT_HEAVY_BUCKET: tl.constexpr,
-):
-    """Build send and receiver-owned destination prefixes from public inputs."""
-    scan = tl.program_id(0)
-    offsets = tl.arange(0, META_SIZE)
-    valid = offsets < R * E
-    if scan == 0:
-        counts = tl.load(splits_ptr + offsets, mask=valid, other=0)
-        inclusive = tl.cumsum(counts, axis=0)
-        tl.store(send_offsets_ptr + offsets, inclusive - counts, mask=valid)
-        if SELECT_HEAVY_BUCKET:
-            max_count = tl.max(tl.where(valid, counts, 0), axis=0)
-            first_max = tl.min(
-                tl.where(valid & (counts == max_count), offsets, META_SIZE), axis=0
-            )
-            tl.store(heavy_bucket_ptr, first_max)
-            tl.store(heavy_bucket_ptr + 1, max_count)
-    else:
-        source = offsets % R
-        expert = offsets // R
-        publish_index = source * E + expert
-        counts = tl.load(a2a_splits_ptr + publish_index, mask=valid, other=0)
-        inclusive = tl.cumsum(counts, axis=0)
-        tl.store(
-            publish_recv_offsets_ptr + publish_index,
-            inclusive - counts,
-            mask=valid,
-        )
-
-
-@triton.jit(do_not_specialize=["rank"])
-def kernel_exchange_dispatch_metadata(
-    publish_recv_offsets_ptr,
-    recv_offsets_ptr,
+def copy_self_tasks(
+    x,
+    inverse,
+    send,
+    prefix,
+    final,
+    output,
+    tasks,
+    task_counts,
+    worker,
     rank,
-    R: tl.constexpr,
+    W: tl.constexpr,
     E: tl.constexpr,
-    E_BLOCK: tl.constexpr,
+    MT: tl.constexpr,
+    T: tl.constexpr,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+    BD: tl.constexpr,
 ):
-    """Publish each receiver's E destination offsets to every source rank."""
-    actual_sub_vec_num = sub_vec_num()
-    ncore = tl.num_programs(0) * actual_sub_vec_num // 2
-    pid = tl.program_id(0) * actual_sub_vec_num // 2
-    global_vec_id = pid * actual_sub_vec_num + sub_vec_id()
-    experts = tl.arange(0, E_BLOCK)
-    expert_mask = experts < E
-    if global_vec_id % 2 == 0:
-        for source_rank in range(pid, R, ncore):
-            source = publish_recv_offsets_ptr + source_rank * E
-            destination = recv_offsets_ptr + rank * E
-            if source_rank == rank:
-                values = tl.load(source + experts, mask=expert_mask, other=0)
-                tl.store(destination + experts, values, mask=expert_mask)
+    count = tl.load(task_counts + rank)
+    base = tl.load(send + rank * E)
+    for task in range(worker, count, W):
+        entry = tasks + (rank * (MT + E) + task) * 3
+        q = tl.load(entry)
+        rows = tl.load(entry + 1).to(tl.int32)
+        expert = tl.load(entry + 2)
+        dst = (
+            tl.load(final + rank * E + expert)
+            + q
+            - tl.load(prefix + rank * (E + 1) + expert)
+        )
+        for begin in range(0, rows, BM):
+            rr = begin + tl.arange(0, BM)
+            tokens = tl.load(inverse + base + q + rr, rr < rows, 0).to(tl.int64)
+            for db in range(tl.cdiv(D, BD)):
+                cols = db * BD + tl.arange(0, BD)
+                mask = (rr[:, None] < rows) & (cols[None, :] < D)
+                data = tl.load(x + tokens[:, None] * D + cols[None, :], mask, 0)
+                tl.store(output + (dst + rr[:, None]) * D + cols[None, :], data, mask)
+
+
+@triton.jit
+def _build_tier_routes(
+    routes,
+    rank,
+    worker,
+    WORKERS: tl.constexpr,
+    R: tl.constexpr,
+    LOCAL: tl.constexpr,
+    FRAME: tl.constexpr,
+    WIDTH: tl.constexpr,
+    TIER: tl.constexpr,
+    FIRST_OWNER: tl.constexpr,
+    LANES: tl.constexpr,
+    QPS: tl.constexpr,
+    CHUNK0: tl.constexpr,
+    CHUNK1: tl.constexpr,
+):
+    """Invert round-robin (peer, QP) ownership and write one tier in cyclic peer order."""
+    if LANES > 0:
+        node_start = rank // LOCAL * LOCAL
+        frame_start = rank // FRAME * FRAME
+        frame_end = tl.minimum(frame_start + FRAME, R)
+        for entry in range(worker, LANES * WIDTH, WORKERS):
+            pair = (entry % WIDTH) * LANES + entry // WIDTH
+            peer_idx = pair // QPS
+            queue = pair % QPS
+            if TIER == 0:
+                peers = LOCAL - 1
+                peer = node_start + (rank - node_start + 1 + peer_idx) % LOCAL
+            elif TIER == 1:
+                peers = frame_end - frame_start - LOCAL
+                peer = frame_start + (node_start + LOCAL - frame_start + peer_idx) % (
+                    frame_end - frame_start
+                )
             else:
-                libshmem_device.putmem(destination, source, E * 8, source_rank)
-    libshmem_device.barrier_all_vec()
-
-
-@triton.jit(do_not_specialize=["rank"])
-def kernel_udma_dispatch_direct(
-    dispatched_input_ptr,
-    output_ptr,
-    splits_ptr,
-    send_offsets_ptr,
-    recv_offsets_ptr,
-    rank,
-    RANK_SIZE: tl.constexpr,
-    E: tl.constexpr,
-    D: tl.constexpr,
-    UDMA_CHUNK_ROWS: tl.constexpr,
-    COMM_BLOCK_N: tl.constexpr,
-    COMM_BLOCK_D: tl.constexpr,
-):
-    """Send expert buckets directly into the final expert-major output.
-
-    One physical core owns one remote PE.  It publishes that PE's disjoint
-    expert buckets with non-blocking UDMA puts and performs one engine-specific
-    completion operation after the batch.  This respects the UDMA restriction
-    against concurrent operations from multiple local cores to the same PE
-    while removing the source-major staging materialization and reorder kernel.
-    """
-    actual_sub_vec_num = sub_vec_num()
-    ncore = tl.num_programs(0) * actual_sub_vec_num // 2
-    pid = tl.program_id(0) * actual_sub_vec_num // 2
-    global_vec_id = pid * actual_sub_vec_num + sub_vec_id()
-
-    if global_vec_id % 2 == 0:
-        for target_rank in range(pid, RANK_SIZE, ncore):
-            if target_rank != rank:
-                first_send_offset = tl.load(send_offsets_ptr + target_rank * E)
-                first_recv_offset = tl.load(recv_offsets_ptr + target_rank * E)
-                has_data = 0
-                for expert in range(E):
-                    metadata_index = target_rank * E + expert
-                    count = tl.load(splits_ptr + metadata_index)
-                    send_offset = tl.load(send_offsets_ptr + metadata_index)
-                    recv_offset = tl.load(recv_offsets_ptr + metadata_index)
-                    if count > 0:
-                        first_send_offset = tl.where(
-                            has_data == 0, send_offset, first_send_offset
-                        )
-                        first_recv_offset = tl.where(
-                            has_data == 0, recv_offset, first_recv_offset
-                        )
-                        has_data = 1
-                        for chunk_begin in range(0, count, UDMA_CHUNK_ROWS):
-                            chunk_rows = tl.minimum(
-                                count - chunk_begin, UDMA_CHUNK_ROWS
-                            )
-                            libshmem_device.putmem_nbi(
-                                output_ptr + (recv_offset + chunk_begin) * D,
-                                dispatched_input_ptr + (send_offset + chunk_begin) * D,
-                                chunk_rows * D * 2,
-                                target_rank,
-                            )
-                if has_data > 0:
-                    libshmem_device.putmem(
-                        output_ptr + first_recv_offset * D,
-                        dispatched_input_ptr + first_send_offset * D,
-                        2,
-                        target_rank,
-                    )
-    # Keep remote-PE producer cores off the local copy critical path.
-    # Sparse idle-core ownership requires all peer IDs to fit.
-    # Otherwise all cores copy disjoint local stripes after sending.
-    if RANK_SIZE <= ncore:
-        self_worker_count = ncore - RANK_SIZE + 1
-        self_worker_id = tl.where(pid == rank, 0, pid - RANK_SIZE + 1)
-        is_self_worker = (pid == rank) | (pid >= RANK_SIZE)
-    else:
-        self_worker_count = ncore
-        self_worker_id = pid
-        is_self_worker = True
-    d_tiles = tl.cdiv(D, COMM_BLOCK_D)
-    for expert in range(E):
-        metadata_index = rank * E + expert
-        count = tl.load(splits_ptr + metadata_index)
-        send_offset = tl.load(send_offsets_ptr + metadata_index)
-        recv_offset = tl.load(recv_offsets_ptr + metadata_index)
-        row_tiles = tl.cdiv(count, COMM_BLOCK_N)
-        total_tasks = row_tiles * d_tiles
-        if (global_vec_id % 2 == 0) & is_self_worker:
-            for task in range(self_worker_id, total_tasks, self_worker_count):
-                row_tile = task // d_tiles
-                d_tile = task % d_tiles
-                ns = row_tile * COMM_BLOCK_N + tl.arange(0, COMM_BLOCK_N)
-                ds = d_tile * COMM_BLOCK_D + tl.arange(0, COMM_BLOCK_D)
-                mask = (ns[:, None] < count) & (ds[None, :] < D)
-                src = (send_offset + ns)[:, None] * D + ds[None, :]
-                dst = (recv_offset + ns)[:, None] * D + ds[None, :]
-                data = tl.load(dispatched_input_ptr + src, mask=mask, other=0.0)
-                tl.store(output_ptr + dst, data, mask=mask)
-
-
-@triton.jit(do_not_specialize=["rank"])
-def kernel_udma_dispatch_direct_wave_inverse(
-    dispatched_input_ptr,
-    output_ptr,
-    splits_ptr,
-    send_offsets_ptr,
-    recv_offsets_ptr,
-    rank,
-    RANK_SIZE: tl.constexpr,
-    E: tl.constexpr,
-    D: tl.constexpr,
-    FIRST_NUM: tl.constexpr,
-    FIRST_DEN: tl.constexpr,
-    WAVE: tl.constexpr,
-    UDMA_CHUNK_ROWS: tl.constexpr,
-):
-    """Send one count-derived half-wave after its pack completes."""
-    actual_sub_vec_num = sub_vec_num()
-    ncore = tl.num_programs(0) * actual_sub_vec_num // 2
-    pid = tl.program_id(0) * actual_sub_vec_num // 2
-    global_vec_id = pid * actual_sub_vec_num + sub_vec_id()
-    if global_vec_id % 2 == 0:
-        for target_rank in range(pid, RANK_SIZE, ncore):
-            if target_rank != rank:
-                first_send_offset = tl.load(send_offsets_ptr + target_rank * E)
-                first_recv_offset = tl.load(recv_offsets_ptr + target_rank * E)
-                has_data = 0
-                for expert in range(E):
-                    metadata_index = target_rank * E + expert
-                    full_count = tl.load(splits_ptr + metadata_index)
-                    first_count = full_count * FIRST_NUM // FIRST_DEN
-                    if WAVE == 0:
-                        count = first_count
-                        wave_offset = 0
-                    else:
-                        count = full_count - first_count
-                        wave_offset = first_count
-                    send_offset = (
-                        tl.load(send_offsets_ptr + metadata_index) + wave_offset
-                    )
-                    recv_offset = (
-                        tl.load(recv_offsets_ptr + metadata_index) + wave_offset
-                    )
-                    if count > 0:
-                        first_send_offset = tl.where(
-                            has_data == 0, send_offset, first_send_offset
-                        )
-                        first_recv_offset = tl.where(
-                            has_data == 0, recv_offset, first_recv_offset
-                        )
-                        has_data = 1
-                        for chunk_begin in range(0, count, UDMA_CHUNK_ROWS):
-                            chunk_rows = tl.minimum(
-                                count - chunk_begin, UDMA_CHUNK_ROWS
-                            )
-                            libshmem_device.putmem_nbi(
-                                output_ptr + (recv_offset + chunk_begin) * D,
-                                dispatched_input_ptr + (send_offset + chunk_begin) * D,
-                                chunk_rows * D * 2,
-                                target_rank,
-                            )
-                if has_data > 0:
-                    libshmem_device.putmem(
-                        output_ptr + first_recv_offset * D,
-                        dispatched_input_ptr + first_send_offset * D,
-                        2,
-                        target_rank,
-                    )
-
-
-@triton.jit(do_not_specialize=["rank"])
-def kernel_dispatch_self_copy(
-    dispatched_input_ptr,
-    output_ptr,
-    splits_ptr,
-    send_offsets_ptr,
-    recv_offsets_ptr,
-    rank,
-    RANK_SIZE: tl.constexpr,
-    E: tl.constexpr,
-    D: tl.constexpr,
-    COMM_BLOCK_N: tl.constexpr,
-    COMM_BLOCK_D: tl.constexpr,
-):
-    actual_sub_vec_num = sub_vec_num()
-    ncore = tl.num_programs(0) * actual_sub_vec_num // 2
-    pid = tl.program_id(0) * actual_sub_vec_num // 2
-    global_vec_id = pid * actual_sub_vec_num + sub_vec_id()
-    # Sparse idle-core ownership requires all peer IDs to fit.
-    # Otherwise all cores copy disjoint local stripes after sending.
-    if RANK_SIZE <= ncore:
-        self_worker_count = ncore - RANK_SIZE + 1
-        self_worker_id = tl.where(pid == rank, 0, pid - RANK_SIZE + 1)
-        is_self_worker = (pid == rank) | (pid >= RANK_SIZE)
-    else:
-        self_worker_count = ncore
-        self_worker_id = pid
-        is_self_worker = True
-    d_tiles = tl.cdiv(D, COMM_BLOCK_D)
-    for expert in range(E):
-        metadata_index = rank * E + expert
-        count = tl.load(splits_ptr + metadata_index)
-        send_offset = tl.load(send_offsets_ptr + metadata_index)
-        recv_offset = tl.load(recv_offsets_ptr + metadata_index)
-        total_tasks = tl.cdiv(count, COMM_BLOCK_N) * d_tiles
-        if (global_vec_id % 2 == 0) & is_self_worker:
-            for task in range(self_worker_id, total_tasks, self_worker_count):
-                row_tile = task // d_tiles
-                d_tile = task % d_tiles
-                ns = row_tile * COMM_BLOCK_N + tl.arange(0, COMM_BLOCK_N)
-                ds = d_tile * COMM_BLOCK_D + tl.arange(0, COMM_BLOCK_D)
-                mask = (ns[:, None] < count) & (ds[None, :] < D)
-                src = (send_offset + ns)[:, None] * D + ds[None, :]
-                dst = (recv_offset + ns)[:, None] * D + ds[None, :]
-                data = tl.load(dispatched_input_ptr + src, mask=mask, other=0.0)
-                tl.store(output_ptr + dst, data, mask=mask)
+                peers = R - (frame_end - frame_start)
+                peer = (frame_end + peer_idx) % R
+            peer = tl.where(peer_idx < peers, peer, rank)
+            phase = rank + peer - (peer > rank).to(tl.int32)
+            if TIER == 0 or QPS == 1:
+                cycle = QPS
+                start = queue
+                length = 1
+            else:
+                group = queue % 2
+                cycle = (CHUNK0 + CHUNK1) * ((QPS + 1 - group) // 2)
+                start = (queue // 2) * (CHUNK0 + CHUNK1) + group * CHUNK0
+                length = tl.where(group == 0, CHUNK0, CHUNK1)
+            route = routes + (FIRST_OWNER * WIDTH + entry) * 5
+            tl.store(route, peer)
+            tl.store(route + 1, queue)
+            tl.store(route + 2, (phase % cycle + cycle - start) % cycle)
+            tl.store(route + 3, cycle)
+            tl.store(route + 4, tl.where(peer_idx < peers, length, 0))
 
 
 @triton.jit
-def kernel_udma_dispatch_sync():
-    libshmem_device.barrier_all_vec()
+def _tile_route(routes, entry, tile):
+    route = routes + entry * 5
+    peer = tl.load(route)
+    queue = tl.load(route + 1)
+    offset = tl.load(route + 2)
+    cycle = tl.load(route + 3)
+    length = tl.load(route + 4)
+    return peer, queue, (tile + offset) % cycle < length
 
 
-def _use_no_drop_contiguous_pack(
-    mlp_input, scatter_index, dispatched_input, start_idx, end_idx
-):
-    return (
-        start_idx == 0
-        and end_idx == mlp_input.shape[0] * scatter_index.shape[1]
-        and mlp_input.is_contiguous()
-        and scatter_index.is_contiguous()
-        and dispatched_input.is_contiguous()
-    )
-
-
-def launch_udma_dispatch(
-    mlp_input,
-    scatter_index,
-    dispatched_input,
-    splits,
-    send_offsets,
-    recv_offsets,
-    output_base,
+@triton.jit
+def _drain_send_window(
+    routes,
+    used,
+    free,
+    owner,
     rank,
-    rank_size,
-    num_local_experts,
-    comm_block_n,
-    comm_block_d,
-    start_idx,
-    end_idx,
+    epoch_base,
+    ticket,
+    count,
+    Q: tl.constexpr,
+    ROUTES: tl.constexpr,
 ):
-    """Launch device pack and direct UDMA exchange into final output order."""
-    D_dim = dispatched_input.shape[1]
-    R = rank_size
-    E = num_local_experts
-    # shmem_device_udma documents a 256 MB maximum per put request.  Use the
-    # largest whole-row chunk that stays within that limit for this D.
-    udma_chunk_rows = max(1, (256 * 1024 * 1024) // (D_dim * 2))
-
-    # Reuse the driver's utility instance to avoid repeated TA 3.6 cache lookups.
-    aicore_num = driver.active.utils.get_aicore_num()
-    pack_block_n = PACK_BLOCK_N
-    # Larger D tiles reduce repeated scatter-index/address work.  The default
-    # auto policy keeps common hidden sizes in one tile where practical and
-    # caps BLOCK_D at 2048; fixed power-of-two overrides remain available for
-    # targeted measurements.
-    pack_block_d = _resolve_pack_block_d(PACK_BLOCK_D_CONFIG, D_dim)
-    token_num = mlp_input.shape[0]
-    topk = scatter_index.shape[1]
-    d_blocks = triton.cdiv(D_dim, pack_block_d)
-    use_no_drop_contiguous = _use_no_drop_contiguous_pack(
-        mlp_input,
-        scatter_index,
-        dispatched_input,
-        start_idx,
-        end_idx,
-    )
-    if use_no_drop_contiguous:
-        # Do not launch a partially valid BLOCK_N program.  Its invalid lanes
-        # load scatter_index with ``other=0`` and therefore compute row 0 as
-        # their destination.  Although the store is masked in Triton, an Ascend950
-        # tail case (N=4097, BLOCK_N=16) intermittently corrupted exactly the
-        # complete output row 0.  Keep the aligned fast body and issue the
-        # remaining tokens through BLOCK_N=1 so every scatter lane is valid.
-        aligned_token_num = token_num - token_num % pack_block_n
-        tail_token_num = token_num - aligned_token_num
-        if aligned_token_num:
-            aligned_grid = (aligned_token_num // pack_block_n * d_blocks, 1, 1)
-            kernel_dispatch_pack[aligned_grid](
-                mlp_input,
-                scatter_index,
-                dispatched_input,
-                N=token_num,
-                D=D_dim,
-                TOPK=topk,
-                TOKEN_OFFSET=0,
-                BLOCK_N=pack_block_n,
-                BLOCK_D=pack_block_d,
+    route_ids = tl.arange(0, triton.next_power_of_2(ROUTES))
+    for entry in range(ROUTES):
+        if ROUTES == 1 or tl.sum(tl.where(route_ids == entry, used, 0), 0) != 0:
+            route = routes + (owner * ROUTES + entry) * 5
+            sh.quiet_lowlevel(
+                tl.load(route),
+                transport=sh.ACLSHMEM_TRANSPORT_UDMA,
+                qp_id=tl.load(route + 1),
             )
-        if tail_token_num:
-            tail_grid = (tail_token_num * d_blocks, 1, 1)
-            kernel_dispatch_pack[tail_grid](
-                mlp_input,
-                scatter_index,
-                dispatched_input,
-                N=token_num,
-                D=D_dim,
-                TOPK=topk,
-                TOKEN_OFFSET=aligned_token_num,
-                BLOCK_N=1,
-                BLOCK_D=pack_block_d,
+    for completed in range(ticket - count, ticket):
+        slot = owner * Q + completed % Q
+        dl.notify(free + slot * SLOT, rank, epoch_base + completed + 1)
+
+
+@triton.jit
+def _packer_lanes(owner, PACKERS: tl.constexpr, OWNERS: tl.constexpr):
+    if PACKERS <= OWNERS:
+        return 1
+    elif PACKERS % OWNERS == 0:
+        return PACKERS // OWNERS
+    else:
+        return PACKERS // OWNERS + (owner < PACKERS % OWNERS).to(tl.int32)
+
+
+@triton.jit(do_not_specialize=["rank", "epoch"])
+def kernel_dispatch_tile_pipeline(
+    x,
+    scatter,
+    counts,
+    incoming,
+    send,
+    final,
+    prefix,
+    totals,
+    inverse,
+    ring,
+    stage,
+    output,
+    flags,
+    routes,
+    receive_tasks,
+    receive_task_counts,
+    receive_tile_offsets,
+    rank,
+    epoch,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    D: tl.constexpr,
+    R: tl.constexpr,
+    E: tl.constexpr,
+    CAP: tl.constexpr,
+    T: tl.constexpr,
+    Q: tl.constexpr,
+    WINDOW: tl.constexpr,
+    B: tl.constexpr,
+    OWNERS: tl.constexpr,
+    ROUTES: tl.constexpr,
+    LOCAL: tl.constexpr,
+    FRAME: tl.constexpr,
+    TIER_LANES: tl.constexpr,
+    TIER_QPS: tl.constexpr,
+    CHUNKS: tl.constexpr,
+    PACKERS: tl.constexpr,
+    WORKERS: tl.constexpr,
+    RB: tl.constexpr,
+    EB: tl.constexpr,
+    BM: tl.constexpr,
+    BD: tl.constexpr,
+):
+    """Packers stripe BM-row blocks across one sender's contiguous GM tile.
+
+    Each group enumerates the same nonempty (tile, route) tickets as its
+    sender. Each packer signals completion. Quiet on the submitting QP frees
+    the shared source slot. Reusing a destination slot waits for the consumer
+    of tile-B regardless of the QP that sent it.
+    """
+    worker = tl.program_id(0)
+    MT: tl.constexpr = (CAP + T - 1) // T
+    # Prepare the inverse map and segmented prefixes cooperatively.
+    for inv_begin in range(worker * 256, N * K, WORKERS * 256):
+        branch = inv_begin + tl.arange(0, 256)
+        dst = tl.load(scatter + branch, branch < N * K, 0)
+        tl.store(inverse + dst, branch // K, branch < N * K)
+    _segment_plan(
+        counts, incoming, send, final, prefix, totals, worker, WORKERS, R, E, RB, EB
+    )
+    for tier in tl.static_range(3):
+        _build_tier_routes(
+            routes,
+            rank,
+            worker,
+            WORKERS,
+            R,
+            LOCAL,
+            FRAME,
+            ROUTES,
+            tier,
+            (0, TIER_LANES[0], TIER_LANES[0] + TIER_LANES[1])[tier],
+            TIER_LANES[tier],
+            TIER_QPS[tier],
+            CHUNKS[tier][0],
+            CHUNKS[tier][1],
+        )
+    sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+    sync_block_all("all_vector", 0)
+    _finish_plan(send, final, totals, worker, WORKERS, R, E, RB, EB)
+    build_receive_tasks(
+        prefix,
+        receive_tasks,
+        receive_task_counts,
+        receive_tile_offsets,
+        worker,
+        WORKERS,
+        R,
+        E,
+        MT,
+        T,
+        EB,
+    )
+    sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+    sync_block_all("all_vector", 1)
+    # All roles fit in the resident vector-core budget.
+    PRODUCERS: tl.constexpr = PACKERS
+    RECEIVERS: tl.constexpr = WORKERS - PRODUCERS - OWNERS
+    epoch_base = tl.cast(epoch, tl.int64) * 4294967296
+    ready = flags + (R + 2 * R * B) * SLOT
+    free = ready + max(PACKERS, OWNERS) * Q * SLOT
+    for peer in range(worker, R, WORKERS):
+        if peer != rank and tl.load(totals + R + peer) > 0:
+            dl.notify(flags + rank * SLOT, peer, epoch)
+    if worker < PRODUCERS:
+        producer_lane = worker // OWNERS
+        GROUP: tl.constexpr = triton.cdiv(OWNERS, PACKERS)
+        if GROUP == 1:
+            ticket = 0
+        else:
+            tickets = tl.full((triton.next_power_of_2(GROUP),), 0, tl.int32)
+            groups = tl.arange(0, triton.next_power_of_2(GROUP))
+        for tile in range(MT):
+            for item in range(ROUTES * GROUP):
+                group = item // ROUTES
+                entry = item % ROUTES
+                candidate = worker % OWNERS + group * PACKERS
+                owner = (
+                    worker % OWNERS if GROUP == 1 else tl.minimum(candidate, OWNERS - 1)
+                )
+                peer, _, selected = _tile_route(routes, owner * ROUTES + entry, tile)
+                base = tl.load(send + peer * E)
+                rows = tl.load(totals + peer).to(tl.int32)
+                q = tile * T
+                if (GROUP == 1 or candidate < OWNERS) and q < rows and selected:
+                    if GROUP > 1:
+                        ticket = tl.sum(tl.where(groups == group, tickets, 0), 0)
+                    slot = owner * Q + ticket % Q
+                    free_token = tl.full((), 0, tl.int32)
+                    if ticket >= Q:
+                        free_token = dl.wait(
+                            free + slot * SLOT,
+                            1,
+                            "sys",
+                            "acquire",
+                            waitValue=epoch_base + ticket - Q + 1,
+                        )
+                    writable_ring = dl.consume_token(ring, free_token)
+                    stride = _packer_lanes(owner, PACKERS, OWNERS) * BM
+                    for begin in range(
+                        producer_lane * BM, tl.minimum(T, rows - q), stride
+                    ):
+                        qs = q + begin + tl.arange(0, BM)
+                        valid = (qs < rows) & (qs < q + T)
+                        tokens = tl.load(inverse + base + qs, valid, 0).to(tl.int64)
+                        ring_rows = slot.to(tl.int64) * T + begin + tl.arange(0, BM)
+                        for db in range(tl.cdiv(D, BD)):
+                            cols = db * BD + tl.arange(0, BD)
+                            mask = valid[:, None] & (cols[None, :] < D)
+                            data = tl.load(
+                                x + tokens[:, None] * D + cols[None, :], mask, 0
+                            )
+                            tl.store(
+                                writable_ring + ring_rows[:, None] * D + cols[None, :],
+                                data,
+                                mask,
+                            )
+                    sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+                    ready_lane = owner if PACKERS < OWNERS else worker
+                    dl.notify(
+                        ready + (ready_lane * Q + ticket % Q) * SLOT,
+                        rank,
+                        epoch_base + ticket + 1,
+                    )
+                    if GROUP == 1:
+                        ticket += 1
+                    else:
+                        tickets = tl.where(groups == group, ticket + 1, tickets)
+        copy_self_tasks(
+            x,
+            inverse,
+            send,
+            prefix,
+            final,
+            output,
+            receive_tasks,
+            receive_task_counts,
+            worker,
+            rank,
+            PACKERS,
+            E,
+            MT,
+            T,
+            D,
+            BM,
+            BD,
+        )
+    elif (worker >= PRODUCERS) & (worker < PRODUCERS + OWNERS):
+        owner = worker - PRODUCERS
+        ticket = 0
+        active = 0
+        route_ids = tl.arange(0, triton.next_power_of_2(ROUTES))
+        used = tl.full((triton.next_power_of_2(ROUTES),), 0, tl.int32)
+        for tile in range(MT):
+            for entry in range(ROUTES):
+                peer, queue, selected = _tile_route(
+                    routes, owner * ROUTES + entry, tile
+                )
+                rows = tl.load(totals + peer).to(tl.int32)
+                q = tile * T
+                if selected and q < rows:
+                    slot = owner * Q + ticket % Q
+                    if tile < B:
+                        flag = flags + peer * SLOT
+                        expected = tl.cast(epoch, tl.int64)
+                    else:
+                        flag = flags + (R + R * B + peer * B + tile % B) * SLOT
+                        expected = epoch_base + tile - B + 1
+                    token = dl.wait(flag, 1, "sys", "acquire", waitValue=expected)
+                    target = dl.consume_token(stage, token)
+                    offset = slot.to(tl.int64) * T * D
+                    for lane in range(_packer_lanes(owner, PACKERS, OWNERS)):
+                        producer = owner + lane * OWNERS
+                        token = dl.wait(
+                            ready + (producer * Q + ticket % Q) * SLOT,
+                            1,
+                            "sys",
+                            "acquire",
+                            waitValue=epoch_base + ticket + 1,
+                        )
+                        offset = dl.consume_token(offset, token)
+                    src = ring + offset
+                    stage_slot = rank.to(tl.int64) * B + tile % B
+                    sh.putmem_signal_nbi_lowlevel(
+                        target + stage_slot * T * D,
+                        src,
+                        (tl.minimum(T, rows - q) * D * 2).to(tl.uint32),
+                        (flags + (R + rank * B + tile % B) * SLOT).to(
+                            tl.pointer_type(tl.uint64)
+                        ),
+                        (tl.cast(epoch, tl.uint64) * 4294967296 + tile + 1),
+                        sh.ACLSHMEM_SIGNAL_SET,
+                        peer,
+                        qp_id=queue,
+                        transport=sh.ACLSHMEM_TRANSPORT_UDMA,
+                    )
+                    ticket += 1
+                    if WINDOW == 1:
+                        sh.quiet_lowlevel(
+                            peer, transport=sh.ACLSHMEM_TRANSPORT_UDMA, qp_id=queue
+                        )
+                        dl.notify(free + slot * SLOT, rank, epoch_base + ticket)
+                    else:
+                        if ROUTES > 1:
+                            used = tl.where(route_ids == entry, 1, used)
+                        active += 1
+                        if active == WINDOW:
+                            _drain_send_window(
+                                routes,
+                                used,
+                                free,
+                                owner,
+                                rank,
+                                epoch_base,
+                                ticket,
+                                WINDOW,
+                                Q,
+                                ROUTES,
+                            )
+                            used = tl.full(
+                                (triton.next_power_of_2(ROUTES),), 0, tl.int32
+                            )
+                            active = 0
+        if WINDOW > 1 and active > 0:
+            _drain_send_window(
+                routes, used, free, owner, rank, epoch_base, ticket, active, Q, ROUTES
             )
     else:
-        pack_grid = (triton.cdiv(token_num, pack_block_n) * d_blocks, 1, 1)
-        kernel_dispatch_pack_dynamic[pack_grid](
-            mlp_input,
-            scatter_index,
-            dispatched_input,
-            token_num,
-            D_dim,
-            topk,
-            start_idx,
-            end_idx,
-            mlp_input.stride(0),
-            mlp_input.stride(1),
-            scatter_index.stride(0),
-            scatter_index.stride(1),
-            dispatched_input.stride(0),
-            dispatched_input.stride(1),
-            BLOCK_N=pack_block_n,
-            BLOCK_D=pack_block_d,
-        )
-    kernel_udma_dispatch_direct[aicore_num, 1, 1](
-        dispatched_input,
-        # Remote RMA address translation must start from the full symmetric
-        # allocation on every rank. ``out`` may be a zero-length local view on
-        # send-only ranks under hot routing and is not a valid remote base.
-        output_base,
-        splits,
-        send_offsets,
-        recv_offsets,
-        rank,
-        RANK_SIZE=R,
-        E=E,
-        D=D_dim,
-        UDMA_CHUNK_ROWS=udma_chunk_rows,
-        COMM_BLOCK_N=comm_block_n,
-        COMM_BLOCK_D=comm_block_d,
-    )
-    kernel_udma_dispatch_sync[aicore_num, 1, 1]()
+        consumer = worker - PRODUCERS - OWNERS
+        if MT <= B:
+            # No slot is overwritten: retain fragment parallelism, but visit
+            # every remote source before advancing to the next task round.
+            if R > 1:
+                sources = tl.arange(0, RB)
+                source_counts = tl.load(receive_task_counts + sources, sources < R, 0)
+                count = tl.max(tl.where(sources != rank, source_counts, 0), 0)
+                for task in range(consumer, count, RECEIVERS):
+                    for peer_slot in range(R - 1):
+                        # Different consumers begin at different remote sources.
+                        source = ((peer_slot + consumer) % (R - 1) + rank + 1) % R
+                        source_count = tl.load(receive_task_counts + source)
+                        if task < source_count:
+                            entry = receive_tasks + (source * (MT + E) + task) * 3
+                            q = tl.load(entry).to(tl.int32)
+                            rows = tl.load(entry + 1).to(tl.int32)
+                            expert = tl.load(entry + 2).to(tl.int32)
+                            token = dl.wait(
+                                flags + (R + source * B + q // T) * SLOT,
+                                1,
+                                "sys",
+                                "acquire",
+                                waitValue=tl.cast(epoch, tl.int64) * 4294967296
+                                + q // T
+                                + 1,
+                            )
+                            acquired = dl.consume_token(stage, token)
+                            copy_receive_task(
+                                acquired,
+                                output,
+                                prefix,
+                                final,
+                                source,
+                                q,
+                                rows,
+                                expert,
+                                E,
+                                B,
+                                T,
+                                D,
+                                BM,
+                                BD,
+                            )
+        elif R > 1:
+            # Tile-major order guarantees progress under receive backpressure.
+            # One worker owns every expert fragment of a tile and releases it once.
+            for item in range(consumer, (R - 1) * MT, RECEIVERS):
+                tile = item // (R - 1)
+                source = (item % (R - 1) + rank + 1) % R
+                count = tl.load(totals + R + source).to(tl.int32)
+                if tile * T < count:
+                    token = dl.wait(
+                        flags + (R + source * B + tile % B) * SLOT,
+                        1,
+                        "sys",
+                        "acquire",
+                        waitValue=tl.cast(epoch, tl.int64) * 4294967296 + tile + 1,
+                    )
+                    acquired = dl.consume_token(stage, token)
+                    begin = tl.load(receive_tile_offsets + source * (MT + 1) + tile)
+                    end = tl.load(receive_tile_offsets + source * (MT + 1) + tile + 1)
+                    for task in range(begin, end):
+                        entry = receive_tasks + (source * (MT + E) + task) * 3
+                        q = tl.load(entry).to(tl.int32)
+                        rows = tl.load(entry + 1).to(tl.int32)
+                        expert = tl.load(entry + 2).to(tl.int32)
+                        copy_receive_task(
+                            acquired,
+                            output,
+                            prefix,
+                            final,
+                            source,
+                            q,
+                            rows,
+                            expert,
+                            E,
+                            B,
+                            T,
+                            D,
+                            BM,
+                            BD,
+                        )
+                    if (tile + B) * T < count:
+                        # Complete reads before the sender overwrites this slot.
+                        sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+                        dl.notify(
+                            flags + (R + R * B + rank * B + tile % B) * SLOT,
+                            source,
+                            tl.cast(epoch, tl.int64) * 4294967296 + tile + 1,
+                        )
 
 
-def launch_wave_dispatch(
-    mlp_input,
-    scatter_index,
-    packed,
-    splits,
-    send_offsets,
-    recv_offsets,
-    output_base,
-    rank,
-    rank_size,
-    experts,
-    comm_block_n,
-    comm_block_d,
-):
-    """Pipeline adaptive destination-major half packs with remote UDMA sends."""
-    if INVERSE_WAVE_CONTEXT is None:
-        raise RuntimeError("wave strategy needs initialized reusable workspace")
-    ctx = INVERSE_WAVE_CONTEXT
-    main_stream = torch.npu.current_stream()
-    pack_stream = ctx["pack_stream"]
-    comm_stream = ctx["comm_stream"]
-    pack_block_d = _resolve_pack_block_d(PACK_BLOCK_D_CONFIG, mlp_input.shape[1])
-    pack_workers = 8
-    heavy_workers = 128
-    helper_groups = (heavy_workers - pack_workers) // pack_workers
-    pack_grid = (
-        rank_size * experts + helper_groups,
-        pack_workers,
-        triton.cdiv(mlp_input.shape[1], pack_block_d),
-    )
-    row_bytes = mlp_input.shape[1] * mlp_input.element_size()
-    tier8_max_rows = max(1, (16 * 1024 * 1024) // row_bytes)
-    tier32_max_rows = max(tier8_max_rows + 1, (64 * 1024 * 1024) // row_bytes)
-    tier64_max_rows = max(tier32_max_rows + 1, (256 * 1024 * 1024) // row_bytes)
-    udma_chunk_rows = max(1, (256 * 1024 * 1024) // (mlp_input.shape[1] * 2))
+def launch_dispatch(c, x, scatter, splits, incoming, output, rank, r, e):
+    """Dispatch contiguous, no-drop inputs using one resident kernel.
 
-    ctx["metadata_ready"].record(main_stream)
-    with torch.npu.stream(pack_stream):
-        pack_stream.wait_event(ctx["metadata_ready"])
-        for wave in range(2):
-            kernel_dispatch_pack_wave_inverse_adaptive[pack_grid](
-                mlp_input,
-                ctx["inverse"],
-                splits,
-                send_offsets,
-                ctx["heavy_bucket"],
-                packed,
-                D=mlp_input.shape[1],
-                TOPK=scatter_index.shape[1],
-                NUM_BUCKETS=rank_size * experts,
-                FIRST_NUM=WAVE_FIRST_NUM,
-                FIRST_DEN=WAVE_FIRST_DEN,
-                WAVE=wave,
-                BASE_WORKERS=pack_workers,
-                HEAVY_WORKERS=heavy_workers,
-                TIER8_MAX_ROWS=tier8_max_rows,
-                TIER32_MAX_ROWS=tier32_max_rows,
-                TIER64_MAX_ROWS=tier64_max_rows,
-                BLOCK_N=PACK_BLOCK_N,
-                BLOCK_D=pack_block_d,
-            )
-            ctx["pack_ready"][wave].record(pack_stream)
-
-    with torch.npu.stream(comm_stream):
-        comm_stream.wait_event(ctx["metadata_ready"])
-        for wave in range(2):
-            comm_stream.wait_event(ctx["pack_ready"][wave])
-            kernel_udma_dispatch_direct_wave_inverse[(rank_size,)](
-                packed,
-                output_base,
-                splits,
-                send_offsets,
-                recv_offsets,
-                rank,
-                RANK_SIZE=rank_size,
-                E=experts,
-                D=mlp_input.shape[1],
-                FIRST_NUM=WAVE_FIRST_NUM,
-                FIRST_DEN=WAVE_FIRST_DEN,
-                WAVE=wave,
-                UDMA_CHUNK_ROWS=udma_chunk_rows,
-            )
-        ctx["comm_done"].record(comm_stream)
-
-    main_stream.wait_event(ctx["pack_ready"][1])
-    kernel_dispatch_self_copy[(driver.active.utils.get_aicore_num(),)](
-        packed,
-        output_base,
-        splits,
-        send_offsets,
-        recv_offsets,
-        rank,
-        RANK_SIZE=rank_size,
-        E=experts,
-        D=mlp_input.shape[1],
-        COMM_BLOCK_N=comm_block_n,
-        COMM_BLOCK_D=comm_block_d,
-    )
-    main_stream.wait_event(ctx["comm_done"])
-    kernel_udma_dispatch_sync[(driver.active.utils.get_aicore_num(),)]()
-
-
-def generate_random_exp_indices(token_num, total_num_experts, topk, drop_ratio=0.0):
-    """Generate random expert routing indices, mirroring NVIDIA test_ep_ll_a2a.py.
-
-    Returns (token_num, topk) int64 tensor on CPU.
+    ``splits`` and ``incoming`` contain counts in peer-major/expert-major order.
+    The workspace is reused on one ordered stream; output is expert-major, then
+    source-major, with stable token order within each segment.
     """
-    exp_indices = []
-    exp_list = list(range(total_num_experts))
-    for tid in range(token_num):
-        top_selected = random.sample(exp_list, topk)
-        for i, _ in enumerate(top_selected):
-            if random.uniform(0, 1) < drop_ratio:
-                top_selected[i] = total_num_experts  # dropped token sentinel
-        exp_indices.append(top_selected)
-    return torch.tensor(exp_indices, dtype=torch.int64)
+    if not x.is_contiguous() or not scatter.is_contiguous():
+        raise ValueError("single dispatch requires contiguous no-drop inputs")
+    epoch = advance_epoch(c)
+    d = x.shape[1]
+    cores = c["cores"]
+    kernel_dispatch_tile_pipeline[(cores,)](
+        x,
+        scatter,
+        splits,
+        incoming,
+        c["send"],
+        c["final"],
+        c["prefix"],
+        c["totals"],
+        c["inverse"],
+        c["ring"],
+        c["stage"],
+        output,
+        c["flags"],
+        c["routes"],
+        c["receive_tasks"],
+        c["receive_task_counts"],
+        c["receive_tile_offsets"],
+        rank,
+        epoch,
+        x.shape[0],
+        scatter.shape[1],
+        d,
+        r,
+        e,
+        c["cap"],
+        TILE,
+        DEPTH,
+        c["send_window"],
+        c["stage_depth"],
+        c["owners"],
+        c["routes"].shape[1],
+        c["ranks_per_node"],
+        c["ranks_per_frame"],
+        c["lanes"],
+        c["qps"],
+        c["chunks"],
+        c["producers"],
+        cores,
+        triton.next_power_of_2(r),
+        triton.next_power_of_2(e),
+        LOCAL_ROWS,
+        c["block_d"],
+        disable_auto_inject_block_sync=True,
+        multibuffer=False,
+    )
 
 
-def generate_hot_exp_indices(token_num, total_num_experts, topk, target_expert=0):
-    """Route every choice to one global expert to stress a single hot bucket."""
-    target_expert = int(target_expert) % total_num_experts
-    return torch.full((token_num, topk), target_expert, dtype=torch.int64)
+def prepare_dispatch_routing(routing, num_local_experts, device):
+    """Prepare common inputs for the kernel and golden from CPU [token, choice] global expert IDs.
 
-
-def generate_skewed_exp_indices(token_num, total_num_experts, topk, target_expert=0):
-    """Route one choice per token to a hotspot and keep top-k experts unique."""
-    if topk > total_num_experts:
+    Scatter maps each choice to its stable packed position. Send counts are flat
+    [destination, local expert] on CPU and device; receive counts are flat
+    [source, local expert] on device. All ranks in the default group participate.
+    """
+    num_experts = dist.get_world_size() * num_local_experts
+    choices = routing.flatten()
+    splits_cpu = torch.bincount(choices, minlength=num_experts).to(torch.int32)
+    if splits_cpu.numel() != num_experts:
         raise ValueError(
-            f"topk={topk} cannot be unique with total_num_experts={total_num_experts}"
+            "routing contains a global expert ID outside the dispatch group"
         )
-    target_expert = int(target_expert) % total_num_experts
-    other_experts = [
-        expert for expert in range(total_num_experts) if expert != target_expert
-    ]
-    routing = []
-    for _ in range(token_num):
-        selected = [target_expert]
-        selected.extend(random.sample(other_experts, topk - 1))
-        random.shuffle(selected)
-        routing.append(selected)
-    return torch.tensor(routing, dtype=torch.int64)
+    scatter = torch.empty(choices.numel(), dtype=torch.int64)
+    scatter[choices.argsort(stable=True)] = torch.arange(choices.numel())
+    splits = splits_cpu.to(device)
+    incoming = torch.empty_like(splits)
+    dist.all_to_all_single(incoming, splits)
+    return scatter.reshape(routing.shape).to(device), splits_cpu, splits, incoming
 
 
 def torch_golden_dispatch(
-    start_idx,
-    end_idx,
     splits_cpu,
     a2a_splits_cpu,
     mlp_input,
@@ -1001,7 +957,10 @@ def torch_golden_dispatch(
     ep_group,
     num_local_experts,
 ):
-    """Torch/HCCL golden synchronized with ``tutorial/torch_golden.py``."""
+    """Dispatch with Torch/HCCL and return rows in expert-major, then source-major order.
+
+    Both split tensors are flat CPU counts in peer-major, then expert-major order.
+    """
     repeated_input = (
         mlp_input.unsqueeze(1)
         .repeat(1, scatter_index.shape[1], 1)
@@ -1009,7 +968,6 @@ def torch_golden_dispatch(
     )
     dispatched_input = torch.empty_like(repeated_input)
     dispatched_input[scatter_index.flatten()] = repeated_input
-    dispatched_input = dispatched_input[start_idx:end_idx]
     a2a_expert_input = torch.empty(
         (int(a2a_splits_cpu.sum()), dispatched_input.shape[-1]),
         device=dispatched_input.device,
@@ -1024,481 +982,91 @@ def torch_golden_dispatch(
         async_op=True,
     )
     handle.wait()
-    inputs_list = torch.split(a2a_expert_input, a2a_splits_cpu.tolist())
-    outputs_list = []
-    for local_expert in range(num_local_experts):
-        for src_rank in range(ep_size):
-            outputs_list.append(
-                inputs_list[src_rank * num_local_experts + local_expert]
-            )
-    return torch.cat(outputs_list, dim=0)
-
-
-def udma_dispatch_recipe(
-    start_idx,
-    end_idx,
-    mlp_input,
-    scatter_index,
-    dispatched_input,
-    splits,
-    a2a_splits,
-    send_offsets,
-    recv_offsets,
-    publish_recv_offsets,
-    output_base,
-    rank,
-    rank_size,
-    num_local_experts,
-    comm_block_n,
-    comm_block_d,
-    strategy,
-):
-    """Full candidate contract matching ``torch_golden_dispatch`` inputs."""
-    if strategy == "wave":
-        if INVERSE_WAVE_CONTEXT is None:
-            raise RuntimeError("wave strategy needs initialized reusable workspace")
-        main_stream = torch.npu.current_stream()
-        pack_stream = INVERSE_WAVE_CONTEXT["pack_stream"]
-        INVERSE_WAVE_CONTEXT["start"].record(main_stream)
-        pack_stream.wait_event(INVERSE_WAVE_CONTEXT["start"])
-        with torch.npu.stream(pack_stream):
-            block = 256
-            kernel_dispatch_inverse_wave_plan[
-                (triton.cdiv(scatter_index.numel(), block),)
-            ](
-                scatter_index,
-                INVERSE_WAVE_CONTEXT["inverse"],
-                TOTAL_BRANCHES=scatter_index.numel(),
-                BLOCK_SIZE=block,
-            )
-
-    num_buckets = rank_size * num_local_experts
-    heavy_bucket = (
-        INVERSE_WAVE_CONTEXT["heavy_bucket"] if strategy == "wave" else send_offsets
-    )
-    kernel_prepare_local_dispatch_metadata[(2,)](
-        a2a_splits,
-        splits,
-        send_offsets,
-        publish_recv_offsets,
-        heavy_bucket,
-        R=rank_size,
-        E=num_local_experts,
-        META_SIZE=triton.next_power_of_2(num_buckets),
-        SELECT_HEAVY_BUCKET=strategy == "wave",
-    )
-    kernel_exchange_dispatch_metadata[driver.active.utils.get_aicore_num(), 1, 1](
-        publish_recv_offsets,
-        recv_offsets,
-        rank,
-        R=rank_size,
-        E=num_local_experts,
-        E_BLOCK=triton.next_power_of_2(num_local_experts),
-    )
-    if strategy == "wave":
-        launch_wave_dispatch(
-            mlp_input,
-            scatter_index,
-            dispatched_input,
-            splits,
-            send_offsets,
-            recv_offsets,
-            output_base,
-            rank,
-            rank_size,
-            num_local_experts,
-            comm_block_n,
-            comm_block_d,
-        )
-        return
-    launch_udma_dispatch(
-        mlp_input,
-        scatter_index,
-        dispatched_input,
-        splits,
-        send_offsets,
-        recv_offsets,
-        output_base,
-        rank,
-        rank_size,
-        num_local_experts,
-        comm_block_n,
-        comm_block_d,
-        start_idx,
-        end_idx,
+    segments = torch.split(a2a_expert_input, a2a_splits_cpu.tolist())
+    return torch.cat(
+        [
+            segments[source * num_local_experts + expert]
+            for expert in range(num_local_experts)
+            for source in range(ep_size)
+        ]
     )
 
 
-def _init_aclshmem(rank, world_size):
-    """Initialize ACL symmetric shared memory environment."""
-    init_aclshmem(rank, world_size, ash_pool_bytes(world_size), ash.OpEngineType.UDMA)
-
-
-def _make_data(
-    token_num,
-    hidden,
-    num_experts,
-    topk,
-    rank,
-    route_mode="random",
-    dtype=torch.bfloat16,
-):
-    """Generate a single test case.
-
-    Mirrors NVIDIA test_ep_ll_a2a._make_data.
-
-    Args:
-        token_num: number of tokens on this rank (N).
-        hidden: hidden dimension (D).
-        num_experts: total global experts (= ep_size * num_local_experts).
-        topk: number of experts each token is routed to.
-        rank: current rank (for seed-offset reproducible data).
-        route_mode: "random" for normal random routing, "hot" for one hot bucket.
-        dtype: tensor data type.
-
-    Returns:
-        mlp_input: (N, D) on NPU.
-        routing: (N, topk) int64 on CPU.
-        topk_weights: (N, topk) float32 on CPU (softmax-normalized).
-    """
-    # Deterministic per-rank seed offset
-    gen_in = torch.Generator(device="cpu").manual_seed(1000 + rank)
-    mlp_input = torch.randn(
-        token_num, hidden, dtype=torch.float32, generator=gen_in
-    ).to(dtype)
-
-    if route_mode == "random":
-        routing = generate_random_exp_indices(token_num, num_experts, topk)
-    elif route_mode == "hot":
-        routing = generate_hot_exp_indices(
-            token_num, num_experts, topk, target_expert=0
-        )
-    elif route_mode == "skewed":
-        routing = generate_skewed_exp_indices(
-            token_num, num_experts, topk, target_expert=0
-        )
-    else:
-        raise ValueError(f"Unsupported route_mode: {route_mode}")
-
-    weight = torch.randn(token_num, topk, dtype=torch.float32)
-    weight = torch.nn.functional.softmax(weight, dim=1)
-
-    return mlp_input, routing, weight
-
-
-def _verify_across_ranks(golden, candidate, pe, world_size, rtol=1e-3, atol=1e-3):
-    """Check numerical accuracy and all-gather pass/fail across ranks.
-
-    Returns True if all ranks passed.
-    """
-    passed = torch.tensor([1], dtype=torch.int32).npu()
-    error_msg = ""
+def assert_dispatch_matches_golden(expected, actual):
+    """Check exact equality and propagate a mismatch to every rank before teardown."""
+    passed = torch.ones(1, dtype=torch.int32, device=actual.device)
+    detail = ""
     try:
-        torch.testing.assert_close(golden, candidate, rtol=rtol, atol=atol)
-    except AssertionError as e:
-        passed[0] = 0
-        error_msg = str(e)
-
-    all_passed = [torch.zeros(1, dtype=torch.int32).npu() for _ in range(world_size)]
-    dist.all_gather(all_passed, passed)
-
-    # Rank-sequential print to avoid interleaved output
-    for rank_id in range(world_size):
-        if pe == rank_id:
-            if all_passed[rank_id].item() == 1:
-                print(f"  {GREEN}[PASS]{RESET} Rank {pe}: matches golden.", flush=True)
-            else:
-                print(
-                    f"  {RED}[FAIL]{RESET} Rank {pe}: mismatch.\n"
-                    f"    Details: {error_msg[:500]}",
-                    flush=True,
-                )
-        dist.barrier()
-
-    return all(r.item() == 1 for r in all_passed)
-
-
-def run_test_distributed(case_executor=None, *, case_selector=None, verify=True):
-    """Run the correctness sweep, optionally delegating A/B execution.
-
-    ``case_executor`` is the narrow interface used by ``python/triton_dist/test/ascend/``.  It receives
-    the golden and candidate recipes plus case metadata, and returns the final
-    golden output.  Benchmark policy and timing therefore stay out of this
-    formal operator file.
-
-    ``case_selector`` optionally filters the complete case list; ``verify``
-    controls output comparison. Standalone calls retain full verification.
-
-    Architecture mirrors NVIDIA test_ep_ll_a2a:
-      _make_data -> torch_moe_a2a_dispatch (golden) -> moe_a2a_dispatch_inline_offsets_consumer_local_bypass (candidate) -> verify.
-    """
-    global INVERSE_WAVE_CONTEXT
-
-    pe = dist.get_rank()
-    local_pe = int(os.environ["LOCAL_RANK"])
-    world_size = dist.get_world_size()
-    ep_size = world_size
-    ep_group = None  # default group == world
-
-    _init_aclshmem(pe, world_size)
-
-    # Build the Cartesian sweep of (route_mode, N, topk, E, hidden_size)
-    test_cases = []
-    for route_mode in ROUTE_MODES:
-        for n_val in N_LIST:
-            for topk in TOPK_LIST:
-                for e_val in NUM_LOCAL_EXPERTS_LIST:
-                    for hidden_size in HIDDEN_SIZE_LIST:
-                        test_cases.append((route_mode, n_val, topk, e_val, hidden_size))
-    if case_selector is not None:
-        test_cases = case_selector(test_cases)
-    total_cases = len(test_cases)
-    if pe == 0:
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    except AssertionError as error:
+        passed.zero_()
+        detail = f"\nRank {dist.get_rank()}: {error}"
+    statuses = [torch.empty_like(passed) for _ in range(dist.get_world_size())]
+    dist.all_gather(statuses, passed)
+    failed = [
+        rank for rank, status in enumerate(torch.cat(statuses).tolist()) if not status
+    ]
+    if failed:
+        raise AssertionError(
+            f"MoE dispatch differs from Torch/HCCL golden on ranks {failed}.{detail}"
+        )
+    if dist.get_rank() == 0:
         print(
-            f"{BOLD}[START]{RESET} MoE A2A dispatch sweep ({total_cases} cases) on "
-            f"world_size={world_size}, hidden_sizes={HIDDEN_SIZE_LIST}, dtype=bfloat16, route_modes={ROUTE_MODES}, "
-            f"mode={'perf' if case_executor else 'correctness'}, "
-            "transport=UDMA, candidate=production_auto_direct",
+            f"[PASS] MoE dispatch matches Torch/HCCL golden exactly on all {len(statuses)} ranks.",
             flush=True,
         )
 
-    COMM_BLOCK_N = int(os.environ.get("MOE_COMM_BLOCK_N", "64"))
-    COMM_BLOCK_D = int(os.environ.get("MOE_COMM_BLOCK_D", "256"))
-    for case_idx, (route_mode, N, topk, E, hidden_size) in enumerate(test_cases):
+
+def main():
+    """Verify a small dispatch to local and neighboring experts against Torch/HCCL."""
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.npu.set_device(local_rank)
+    dist.init_process_group("hccl")
+    context = output = None
+    initialized = False
+    try:
+        rank, r = dist.get_rank(), dist.get_world_size()
+        n, k, d, e = 4096, 8, 4096, 32
+        device = torch.device("npu", local_rank)
+        branch = torch.arange(n * k)
+        routing = (rank + branch % k) % r * e + (branch // k + branch % k) % e
+        torch.manual_seed(2026 + rank)
+        x = torch.randn(n, d, dtype=torch.bfloat16, device=device)
+        depth = min(STAGE_DEPTH, triton.cdiv(n * k, TILE))
+        cores = driver.active.utils.get_aivector_core_num()
+        signal_bytes = (r + 2 * r * depth + 2 * cores * DEPTH) * SLOT.value * 8
+        required = (
+            r * (n * k + depth * TILE) * d * 2 + signal_bytes + 4 * SHMEM_PAGE_SIZE
+        )
+        heap_bytes = triton.cdiv(required, SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
         dist.barrier()
-        num_experts = ep_size * E
-        pack_block_d = _resolve_pack_block_d(PACK_BLOCK_D_CONFIG, hidden_size)
-
-        if pe == 0:
-            print(
-                f"\n{BOLD}Case {case_idx + 1}/{total_cases}:{RESET} N={N}, topk={topk}, "
-                f"E={E}, D={hidden_size}, ep={ep_size}, route={route_mode}, "
-                f"transport=UDMA",
-                flush=True,
-            )
-
-        dtype = torch.bfloat16
-
-        # ---- 1. Generate deterministic data (identical across A/B files) ----
-        # Keep the routing stream fixed across adjacent N values so an N-boundary
-        # sweep changes shape rather than changing shape and routing together.
-        # Each rank still has a distinct, deterministic route stream.
-        case_seed = ROUTE_SEED + pe
-        random.seed(case_seed)
-        torch.manual_seed(case_seed)
-        mlp_input, routing, _ = _make_data(
-            N, hidden_size, num_experts, topk, pe, route_mode, dtype
+        init_dispatch_shmem(rank, r, heap_bytes)
+        initialized = True
+        scatter, splits_cpu, splits, incoming = prepare_dispatch_routing(
+            routing.reshape(n, k), e, device
         )
-        mlp_input = mlp_input.npu()
-
-        # ---- 2. Pre-compute host-side splits and scatter_index ----
-        splits_cpu = torch.bincount(routing.flatten(), minlength=num_experts).to(
-            torch.int32
+        golden = torch_golden_dispatch(
+            splits_cpu, incoming.cpu(), x, scatter, r, None, e
         )
-        splits = splits_cpu.npu()
-
-        # scatter_index is the inverse stable-sort permutation required by the
-        # benchmark: original flattened branch -> rank-major permuted position.
-        _, index_choosed = routing.flatten().sort(stable=True)
-        scatter_index_cpu = torch.empty(N * topk, dtype=torch.int64)
-        scatter_index_cpu[index_choosed] = torch.arange(N * topk, dtype=torch.int64)
-        scatter_index = scatter_index_cpu.reshape(N, topk).npu()
-        start_idx = 0
-        end_idx = int(splits_cpu.sum().item())
-
-        # ---- 3. Gather all send counts and derive receive-count metadata ----
-        # splits_all[src, dest, expert] contains the number of tokens that src
-        # sends to one local expert on dest. Transpose it to the layout consumed
-        # by the golden and Triton launcher: [dest, src, expert].
-        rows = [torch.empty_like(splits) for _ in range(ep_size)]
-        dist.all_gather(rows, splits, group=ep_group)
-        splits_all = torch.stack(rows).reshape(ep_size, ep_size, E)
-        a2a_splits_all = (
-            splits_all.permute(1, 0, 2).contiguous().reshape(ep_size, num_experts)
+        context = prepare_context(n, k, d, r, e, n * k, local_rank, device)
+        output = ash.aclshmem_create_tensor(
+            [r * n * k * d], dtype=torch.bfloat16, device_id=local_rank
         )
-        a2a_splits = a2a_splits_all[pe].contiguous()
-
-        # Only capacity workspaces are prepared outside timing.  Every offset
-        # is rebuilt from the public local splits inside the candidate recipe.
-        send_offsets = torch.empty(num_experts, dtype=torch.int64, device=splits.device)
-        dist.barrier()
-        recv_offsets = ash.aclshmem_create_tensor(
-            [num_experts], dtype=torch.int64, device_id=local_pe
-        )
-        publish_recv_offsets = torch.empty_like(send_offsets)
-        strategy = select_dispatch_strategy(
-            N,
-            hidden_size,
-            topk,
-            mlp_input.element_size(),
-            ep_size,
-            full_range=(
-                start_idx == 0
-                and end_idx == N * topk
-                and mlp_input.is_contiguous()
-                and scatter_index.is_contiguous()
-            ),
-        )
-
-        peer_capacity = max(
-            1,
-            int(a2a_splits_all.reshape(ep_size, ep_size, E).sum(-1).max().item()),
-        )
-        a2a_splits_cpu = a2a_splits.cpu()
-        if pe == 0:
-            timing_boundary = (
-                "timing_boundary=common_inputs_full_recipe, " if case_executor else ""
-            )
-            print(
-                f"  symmetric_output_rows={ep_size * peer_capacity}, "
-                f"pack_block_n={PACK_BLOCK_N}, "
-                f"pack_block_d_config={PACK_BLOCK_D_CONFIG}, "
-                f"pack_block_d_effective={pack_block_d}, "
-                "pack_mode=no_drop_auto, exchange_mode=direct, "
-                f"strategy={strategy}, "
-                f"{timing_boundary}"
-                f"selector_remote_mib="
-                f"{N * topk * hidden_size * 2 * (ep_size - 1) / ep_size / 2**20:.1f}, "
-                f"selector_threshold_mib={WAVE_REMOTE_BYTES_THRESHOLD / 2**20:.0f}, "
-                f"comm_block_n={COMM_BLOCK_N}, comm_block_d={COMM_BLOCK_D}",
-                flush=True,
-            )
-
-        # Sanity: send total must equal N*topk (no token dropping)
-        assert (
-            int(splits_cpu.sum().item()) == N * topk
-        ), f"Rank {pe}: splits sum {splits_cpu.sum()} != N*topk {N*topk}"
-
-        def run_golden():
-            return torch_golden_dispatch(
-                start_idx,
-                end_idx,
-                splits_cpu,
-                a2a_splits_cpu,
-                mlp_input,
-                scatter_index,
-                ep_size,
-                ep_group,
-                E,
-            )
-
-        # ---- 4. Candidate storage and recipe ----
-        total_recv = int(a2a_splits.sum().item())
-        dist.barrier()
-        output_base = ash.aclshmem_create_tensor(
-            [ep_size * peer_capacity * hidden_size],
-            dtype=dtype,
-            device_id=local_pe,
-        )
-        out = output_base[: total_recv * hidden_size].view(total_recv, hidden_size)
-        dispatched_input = torch.empty(
-            (end_idx - start_idx, hidden_size),
-            dtype=dtype,
-            device=mlp_input.device,
-        )
-        if pe == 0:
-            if _use_no_drop_contiguous_pack(
-                mlp_input,
-                scatter_index,
-                dispatched_input,
-                start_idx,
-                end_idx,
-            ):
-                if strategy == "wave":
-                    actual_pack_variant = "inverse_destination_adaptive_half_wave"
-                else:
-                    actual_pack_variant = (
-                        "no_drop_contiguous_split_tail"
-                        if mlp_input.shape[0] % PACK_BLOCK_N
-                        else "no_drop_contiguous"
-                    )
-            else:
-                actual_pack_variant = "dynamic"
-            print(f"  pack_variant={actual_pack_variant}", flush=True)
-        output_base.fill_(float("nan"))
-        dispatched_input.fill_(float("nan"))
+        output.fill_(float("nan"))
         torch.npu.synchronize()
-        if strategy == "wave":
-            INVERSE_WAVE_CONTEXT = prepare_inverse_wave_context(
-                scatter_index.numel(), mlp_input.device
-            )
-
-        def run_candidate():
-            udma_dispatch_recipe(
-                start_idx,
-                end_idx,
-                mlp_input,
-                scatter_index,
-                dispatched_input,
-                splits,
-                a2a_splits,
-                send_offsets,
-                recv_offsets,
-                publish_recv_offsets,
-                output_base,
-                pe,
-                ep_size,
-                E,
-                COMM_BLOCK_N,
-                COMM_BLOCK_D,
-                strategy,
-            )
-
-        # ---- 5. Execute once for correctness, or delegate timing to python/triton_dist/test/ascend/ ----
-        case_info = {
-            "route": route_mode,
-            "n": N,
-            "d": hidden_size,
-            "topk": topk,
-            "local_experts": E,
-            "ranks": world_size,
-            "strategy": strategy,
-        }
-        if case_executor is None:
-            dist.barrier()
-            torch.npu.synchronize()
-            golden = run_golden()
-            torch.npu.synchronize()
-            dist.barrier()
-            torch.npu.synchronize()
-            run_candidate()
-            torch.npu.synchronize()
-        else:
-            golden = case_executor(run_golden, run_candidate, case_info)
-        assert golden is not None
-
         dist.barrier()
-
-        # ---- 6. Verify ----
-        all_passed_flag = (
-            _verify_across_ranks(golden, out, pe, world_size) if verify else True
-        )
-
-        del out
-        ash.aclshmem_free_tensor(output_base)
-        ash.aclshmem_free_tensor(recv_offsets)
-
-        if not all_passed_flag:
-            _ = ash.aclshmem_finialize()
-            raise AssertionError(
-                f"Sweep failed at case: route={route_mode}, N={N}, D={hidden_size}, topk={topk}, E={E}"
-            )
-
-    _ = ash.aclshmem_finialize()
-    if pe == 0:
-        print(
-            f"\n{GREEN}[SUCCESS]{RESET} All {total_cases} MoE A2A dispatch cases "
-            f"{'verified' if verify else 'completed'}."
-        )
+        launch_dispatch(context, x, scatter, splits, incoming, output, rank, r, e)
+        assert_dispatch_matches_golden(golden, output[: golden.numel()].view_as(golden))
+    finally:
+        if initialized:
+            torch.npu.synchronize()
+            if output is not None:
+                ash.aclshmem_free_tensor(output)
+            if context is not None:
+                free_context(context)
+            ash.aclshmem_finialize()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
-    local_pe = int(os.environ["LOCAL_RANK"])
-    pe = int(os.environ["RANK"])
-    torch.npu.set_device(local_pe)
-    dist.init_process_group(backend="hccl", rank=pe)
-    world_size = dist.get_world_size()
-
-    print(f"[INFO] Rank {local_pe} of {world_size} initialized")
-    dist.barrier()
-    run_test_distributed()
+    main()
