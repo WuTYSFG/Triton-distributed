@@ -65,17 +65,17 @@ MODE = "both"
 CASE = "full"
 
 
-def run_options(argv=None):
-    """Parse shared options, leaving operator-specific options to the script.
+def run_options(argv=None, *, strict=False, description=None):
+    """Parse shared options, leaving operator-specific options to the script by default.
 
-    Call once at script startup to set the shared MODE and CASE variables.
+    Use strict=True for a standalone CLI with help and unknown-option errors.
     """
     global MODE, CASE
 
-    parser = argparse.ArgumentParser(add_help=False)
+    parser = argparse.ArgumentParser(add_help=strict, description=description)
     parser.add_argument("--mode", choices=("verify", "perf", "both"), default="both")
     parser.add_argument("--case", choices=("random", "full"), default="full")
-    options = parser.parse_known_args(argv)[0]
+    options = parser.parse_args(argv) if strict else parser.parse_known_args(argv)[0]
     MODE, CASE = options.mode, options.case
     return options
 
@@ -256,6 +256,7 @@ def prof(
             result = func(*args, **kwargs)
             torch.npu.synchronize()
             do_barrier()
+            del result
         starts = [torch.npu.Event(enable_timing=True) for _ in range(n_iters)]
         ends = [torch.npu.Event(enable_timing=True) for _ in range(n_iters)]
         for index in range(n_iters):
@@ -268,6 +269,8 @@ def prof(
             ends[index].record()
             torch.npu.synchronize()
             do_barrier()
+            if index + 1 < n_iters:
+                del result
         torch.npu.synchronize()
         wrapper.prof = ProfRecord(
             tag, [start.elapsed_time(end) for start, end in zip(starts, ends)]

@@ -9,7 +9,6 @@ this script re-uses its kernel and golden functions and only adds event timing:
     torchrun --standalone --nproc_per_node=2 \
       python/triton_dist/test/ascend/reverse-all2all-udma.py
 """
-
 import gc
 import os
 
@@ -21,12 +20,10 @@ from triton.runtime import driver
 from prof import (
     check_all_ranks_close,
     load_tutorial,
-    perf_enabled,
     prof,
     prof_report,
     run_options,
     select_cases,
-    verify_enabled,
 )
 from utils import init_aclshmem
 
@@ -48,9 +45,10 @@ def main():
     )
     H_list = [3, 6, 8, 12, 16, 24, 28, 32, 40, 48, 56]
     D = 128
-    COMM_BLOCK_S = 512
+    COMM_BLOCK_S = tut.COMM_BLOCK_S
+    LOCAL_BLOCK_S = tut.LOCAL_BLOCK_S
     COMM_BLOCK_D = D
-    buffer_num = 4
+    buffer_num = 8
 
     # Multi-QP runs must create the UDMA queue pairs before the aclshmem
     # session starts; the launch path resolves the same env knobs.
@@ -67,8 +65,10 @@ def main():
             f"/frame:{cfg.inter_frame_qp_num} "
             f"aicore_num={driver.active.utils.get_aicore_num()} "
             f"vector_cores={vec_num} "
-            f"block_s={COMM_BLOCK_S} block_d={COMM_BLOCK_D} "
-            f"buffer_num={buffer_num} cases={len(S_ranges) * len(H_list)}",
+            f"comm_block_s={COMM_BLOCK_S} local_block_s={LOCAL_BLOCK_S} "
+            f"block_d={COMM_BLOCK_D} "
+            f"buffer_num={buffer_num} "
+            f"cases={len(S_ranges) * len(H_list)}",
             flush=True,
         )
 
@@ -122,6 +122,7 @@ def main():
                 D,
                 COMM_BLOCK_S,
                 COMM_BLOCK_D,
+                LOCAL_BLOCK_S=LOCAL_BLOCK_S,
             )
 
             @prof(label="reverse_all2all_udma")
@@ -135,16 +136,14 @@ def main():
             try:
                 C_golden = run_golden()
                 run_kernel()
-                if perf_enabled():
-                    prof_report(run_golden, run_kernel, context=f"S={S} H={H}")
-                if verify_enabled():
-                    check_all_ranks_close(
-                        C_local,
-                        C_golden,
-                        rtol=5e-3,
-                        atol=5e-3,
-                        context=f"S={S}, H={H}",
-                    )
+                prof_report(run_golden, run_kernel, context=f"S={S} H={H}")
+                check_all_ranks_close(
+                    C_local,
+                    C_golden,
+                    rtol=5e-3,
+                    atol=5e-3,
+                    context=f"S={S}, H={H}",
+                )
             finally:
                 ash.aclshmem_free_tensor(peer_mem)
                 ash.aclshmem_free_tensor(signal_mem)

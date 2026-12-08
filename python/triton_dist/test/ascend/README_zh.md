@@ -127,6 +127,17 @@ shape 扫描范围配置：
 
 random 模式从上述配置形成的组合中抽样。
 
+MoE Dispatch 还支持用 `MOE_D` 设置隐藏维度（默认 `4096,12288`），用 `MOE_ROUTE_MODES` 选择 `random`、`hot` 或 `skewed` 路由。下面的双卡 BF16 用例在随机和热点路由下与 Torch/HCCL 参考结果做精确比对：
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1 QP_NUM=2 MOE_COMM_TILE_ROWS=32 \
+MOE_N_LIST=256 MOE_TOPK_LIST=2 MOE_NLE_LIST=4 MOE_D=128 MOE_ROUTE_MODES=random,hot \
+torchrun --standalone --nproc_per_node=2 \
+  python/triton_dist/test/ascend/moe-dispatch-udma.py --mode=verify
+```
+
+将 `--mode=verify` 换成 `--mode=both` 可同时输出耗时。Dispatch kernel 从输入和已交换的收发计数开始计时，包含计算偏移、生成发送计划、打包、UDMA 传输和恢复输出布局；不包含输入生成、计数交换和工作区分配。Reverse All-to-All 测试沿用教程中的 `COMM_BLOCK_S` 和 `LOCAL_BLOCK_S`。两个算子的配置见教程中的 [UDMA 多 QP 路由与分块设置](../../../../tutorials/ascend/README_zh.md#udma-多-qp-路由)。
+
 从仓库根目录快速运行性能测试：
 
 ```bash

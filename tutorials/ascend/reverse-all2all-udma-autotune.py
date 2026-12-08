@@ -327,8 +327,8 @@ def torch_reverse_a2a(tensor, dsp_size, group=None):
     send = send.transpose(1, 0).contiguous()
     recv = torch.empty(send.shape, dtype=send.dtype, device=send.device)
     dist.all_to_all_single(recv, send, group=group)
-    recv = recv.transpose(0, 1).contiguous()
-    return recv
+    del send
+    return recv.transpose(0, 1).contiguous()
 
 
 def _init_shmem(rank, rank_size, local_mem_size):
