@@ -174,7 +174,7 @@ def _notify_local_done(
     dl.notify(dl.consume_token(done_ptr, completed), rank, signal=gen, sig_op="set")
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rank"])
 def kernel_allgather_gemm(
     # Pointers to matrices
     a_ptr,
@@ -376,7 +376,7 @@ def kernel_allgather_gemm(
                     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rank"])
 def kernel_allgather_gemm_streamk(
     a_ptr,
     b_ptr,
@@ -584,7 +584,7 @@ def kernel_allgather_gemm_streamk(
                 )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rank"])
 def kernel_allgather_gemm_b_full_load(
     a_ptr,
     b_ptr,

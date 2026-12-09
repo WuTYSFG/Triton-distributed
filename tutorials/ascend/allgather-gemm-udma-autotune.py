@@ -85,7 +85,7 @@ _TUTORIAL_CONFIG = {
 }
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rank"])
 def kernel_allgather_gemm(
     # Pointers to matrices
     a_ptr,
@@ -545,7 +545,71 @@ def ash_pool_bytes(world_size, int_k_max) -> int:
     return pool_bytes
 
 
+def _precompile_configs(A, B, C, peer_mem, signal_mem, rank, rank_size):
+    """Compile unique specializations on local rank 0 first to avoid cache races."""
+    M, K = A.shape
+    _, N = B.shape
+    ncore = driver.active.utils.get_aicore_num()
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    pruned = _function_autotuned_allgather_gemm.get_pruned_config(
+        A, B, C, peer_mem, signal_mem, rank, rank_size
+    )
+    seen = set()
+    unique_configs = []
+    for cfg in pruned:
+        spec_key = (
+            cfg["pvalue"],
+            cfg["BLOCK_SIZE_M"],
+            cfg["BLOCK_SIZE_N"],
+            cfg["BLOCK_SIZE_K"],
+            cfg["COMM_BLOCK_SIZE_M"],
+            cfg["COMM_BLOCK_SIZE_K"],
+        )
+        if spec_key not in seen:
+            seen.add(spec_key)
+            unique_configs.append(cfg)
+
+    def _compile_all():
+        for cfg in unique_configs:
+            kernel_allgather_gemm.warmup(
+                A,
+                B,
+                C,
+                peer_mem,
+                signal_mem,
+                rank,
+                rank_size,
+                cfg["buffer_num"],
+                M,
+                N,
+                K,
+                A.stride(0),
+                A.stride(1),
+                B.stride(0),
+                B.stride(1),
+                C.stride(0),
+                C.stride(1),
+                cfg["pvalue"],
+                cfg["BLOCK_SIZE_M"],
+                cfg["BLOCK_SIZE_N"],
+                cfg["BLOCK_SIZE_K"],
+                cfg["COMM_BLOCK_SIZE_M"],
+                cfg["COMM_BLOCK_SIZE_K"],
+                SIGNAL_STRIDE,
+                disable_auto_inject_block_sync=True,
+                grid=(ncore, 1, 1),
+            )
+
+    if local_rank == 0:
+        _compile_all()
+    dist.barrier()
+    if local_rank != 0:
+        _compile_all()
+    dist.barrier()
+
+
 def run_test_case(M, N, K, pe, world_size, dtype, process_group, manifest):
+    local_pe = int(os.environ["LOCAL_RANK"])
     peer_mem_size = max(
         _peer_mem_elems(config, world_size, K) for config in TUNE_CONFIG_SPACE
     )
@@ -575,6 +639,7 @@ def run_test_case(M, N, K, pe, world_size, dtype, process_group, manifest):
 
     # Compute golden reference using torch.distributed.all_gather
     C_golden = torch_allgather_gemm(A_local, B, world_size)
+    _precompile_configs(A_local, B, C, peer_mem, signal_mem, pe, world_size)
     _function_autotuned_allgather_gemm(
         A_local,
         B,

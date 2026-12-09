@@ -67,7 +67,7 @@ RESET = "\033[0m"
 BOLD = "\033[1m"
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rank"])
 def kernel_allgather_gemm(
     # Pointers to matrices
     a_ptr,
