@@ -34,11 +34,13 @@ def signal_mem_elems(
     *,
     stages: int = 512,
 ) -> int:
-    """Return int32 elements for per-stage ready and consumed signal slots."""
+    """Return int32 elements for per-stage ready, consumed, and local-done slots."""
     if ncore is None:
         ncore = driver.active.utils.get_aicore_num()
     release_stages = max(stages - buffer_num, 0)
-    return (stages + release_stages) * world_size * ncore * SIGNAL_STRIDE
+    return (
+        (stages + release_stages) * world_size + release_stages
+    ) * ncore * SIGNAL_STRIDE
 
 
 def _ash_pool_bytes(required: int) -> int:
@@ -108,7 +110,10 @@ def kernel_allgather_gemm(
     num_loops_m = tl.cdiv(M, BLOCK_SIZE_M * pvalue)
     num_loops_n = tl.cdiv(N, BLOCK_SIZE_N)
     buffer_row_size = BLOCK_SIZE_M * pvalue * rank_size
+    active_cores = tl.minimum(pvalue * num_loops_n * rank_size, ncore)
+    release_stages = tl.maximum(num_loops_m - buffer_num, 0)
     consumed_offset = num_loops_m * rank_size * ncore
+    local_done_offset = consumed_offset + release_stages * rank_size * ncore
 
     with ext.scope(core_mode="vector"):
         subblock_idx = sub_vec_id()
@@ -125,9 +130,9 @@ def kernel_allgather_gemm(
                     prev_stage = global_id_m - buffer_num
                     consumed_token = dl.wait(
                         signal_mem_ptr
-                        + (consumed_offset + prev_stage * rank_size * ncore)
+                        + (consumed_offset + prev_stage * rank_size * active_cores)
                         * SIG_STRIDE,
-                        rank_size * ncore,
+                        rank_size * active_cores,
                         "sys",
                         "acquire",
                         waitValue=1,
@@ -196,22 +201,24 @@ def kernel_allgather_gemm(
                         signal=1,
                         sig_op="set",
                     )
-        elif subblock_idx == 0:
+        elif subblock_idx == 0 and pid < active_cores:
             for global_id_m in range(0, num_loops_m):
                 if global_id_m + buffer_num < num_loops_m:
-                    event = 12 + global_id_m % 4
-                    ext.sync_block_wait(
-                        "cube", "vector", event, ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_MTE2
+                    done_ptr = (
+                        signal_mem_ptr
+                        + (local_done_offset + global_id_m * ncore + pid) * SIG_STRIDE
                     )
+                    done_token = dl.wait(done_ptr, 1, "sys", "acquire", waitValue=1)
+                    credit_ptr = dl.consume_token(signal_mem_ptr, done_token)
                     libshmem_device.quiet_lowlevel(
                         transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
                     )
                     for target_rank in range(rank_size):
                         dl.notify(
-                            signal_mem_ptr
+                            credit_ptr
                             + (
                                 consumed_offset
-                                + (global_id_m * rank_size + rank) * ncore
+                                + (global_id_m * rank_size + rank) * active_cores
                                 + pid
                             )
                             * SIG_STRIDE,
@@ -238,7 +245,8 @@ def kernel_allgather_gemm(
             peer_mem_ready_ptr = dl.consume_token(peer_mem_ptr, ready_token)
             weights = dl.consume_token(b_ptr, ready_token)
             num_tiles_m = tl.cdiv(actual_block_size_m, BLOCK_SIZE_M)
-            for block_id in range(pid, num_tiles_m * num_loops_n * rank_size, ncore):
+            total_tiles = num_tiles_m * num_loops_n * rank_size
+            for block_id in range(pid, total_tiles, ncore):
                 block_id_m, block_id_n = gemm_swizzle2d(
                     block_id,
                     rank_size * BLOCK_SIZE_M * num_tiles_m,
@@ -290,27 +298,41 @@ def kernel_allgather_gemm(
                 c = accumulator.to(dtype)
                 # -----------------------------------------------------------
                 # Write back the block of the output matrix C with masks.
-                offs_cm = (
+                first_row = (
                     (block_id_m // pvalue).to(tl.int64) * M
                     + global_id_m * BLOCK_SIZE_M * pvalue
                     + (block_id_m % pvalue) * BLOCK_SIZE_M
-                    + tl.arange(0, BLOCK_SIZE_M)
-                ).to(tl.int64)
-                offs_cn = (
-                    block_id_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-                ).to(tl.int64)
+                )
+                first_col = block_id_n.to(tl.int64) * BLOCK_SIZE_N
+                tile_ptr = c_ptr + first_row * stride_cm + first_col * stride_cn
+                rows = tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
+                cols = tl.arange(0, BLOCK_SIZE_N).to(tl.int64)
+                offs_cm = first_row + rows
+                offs_cn = first_col + cols
                 c_ptrs = (
-                    c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+                    tile_ptr + stride_cm * rows[:, None] + stride_cn * cols[None, :]
                 )
                 c_mask = (offs_cm[:, None] < M * (block_id_m // pvalue + 1)) & (
                     offs_cn[None, :] < N
                 )
                 tl.store(c_ptrs, c, mask=c_mask)
-            if global_id_m + buffer_num < num_loops_m:
-                event = 12 + global_id_m % 4
-                ext.sync_block_set(
-                    "cube", "vector", event, ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_MTE2
-                )
+                if (
+                    global_id_m + buffer_num < num_loops_m
+                    and block_id + ncore >= total_tiles
+                ):
+                    completed = tl.load(
+                        tile_ptr.to(tl.pointer_type(tl.int16)), volatile=True
+                    ).to(tl.int32)
+                    done_ptr = (
+                        signal_mem_ptr
+                        + (local_done_offset + global_id_m * ncore + pid) * SIG_STRIDE
+                    )
+                    dl.notify(
+                        dl.consume_token(done_ptr, completed),
+                        rank,
+                        signal=1,
+                        sig_op="set",
+                    )
 
 
 def allgather_gemm(
