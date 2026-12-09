@@ -85,7 +85,8 @@ def run_test_case(config, pe, world_size, dtype):
     peer_mem_size = peer_staging_elems(
         block_m, block_k, K, world_size, BUFFER_NUM, pvalue
     )
-    signal_size = tut.signal_mem_elems(world_size, BUFFER_NUM)
+    stages = -(-M // (block_m * pvalue))
+    signal_size = tut.signal_mem_elems(world_size, BUFFER_NUM, stages=stages)
     peer_mem = ash.aclshmem_create_tensor(
         [peer_mem_size],
         dtype=dtype,
@@ -196,8 +197,12 @@ if __name__ == "__main__":
 
     # One heap for the whole CSV sweep: largest peer staging + signal buffer,
     # each page-aligned independently.
+    max_stages = max(
+        -(-config[0] // (config[4] * config[7])) for config in selected
+    )
     signal_bytes = tut._align_page(
-        tut.signal_mem_elems(world_size, BUFFER_NUM) * tut.SIGNAL_DTYPE.itemsize
+        tut.signal_mem_elems(world_size, BUFFER_NUM, stages=max_stages)
+        * tut.SIGNAL_DTYPE.itemsize
     )
     max_required = (
         max(

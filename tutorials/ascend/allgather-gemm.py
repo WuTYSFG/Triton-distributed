@@ -26,7 +26,7 @@ def _align_page(nbytes: int) -> int:
     return -(-nbytes // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
 
 
-def signal_mem_elems(world_size: int, buffer_num: int, ncore: int | None = None) -> int:
+def signal_mem_elems(world_size: int, buffer_num: int, ncore=None) -> int:
     """Return int32 elements for per-core ready and consumed signal slots."""
     if ncore is None:
         ncore = driver.active.utils.get_aicore_num()

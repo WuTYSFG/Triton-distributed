@@ -35,19 +35,19 @@ def _align_page(nbytes: int) -> int:
     return -(-nbytes // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
 
 
-def signal_mem_elems(world_size: int, buffer_num: int, ncore: int | None = None, *, basic_stages: int | None = None) -> int:
-    """Size ready flags, remote credits and local completion flags for the selected layout."""
+def signal_mem_elems(
+    world_size: int,
+    buffer_num: int,
+    ncore=None,
+    *,
+    stages: int = 512,
+) -> int:
+    """Size stage ready flags, remote credits and local completion flags."""
     if ncore is None:
         ncore = driver.active.utils.get_aicore_num()
-    if basic_stages is not None:
-        release_slots = min(buffer_num, max(basic_stages - buffer_num, 0))
-        local_done_slots = release_slots * ncore if world_size > 1 else 0
-        return ((basic_stages + release_slots) * world_size + local_done_slots) * SIGNAL_STRIDE
-    nvec = driver.active.utils.get_aivector_core_num()
-    ready_stride = world_size + nvec
-    return (
-        buffer_num * (ready_stride + ncore + world_size * ncore)
-    ) * SIGNAL_STRIDE
+    release_slots = min(buffer_num, max(stages - buffer_num, 0))
+    local_done_slots = release_slots * ncore if world_size > 1 else 0
+    return ((stages + release_slots) * world_size + local_done_slots) * SIGNAL_STRIDE
 
 
 GREEN = "\033[92m"
@@ -550,12 +550,12 @@ def run_test_case(M, N, K, pe, world_size, dtype, process_group, manifest):
         _peer_mem_elems(config, world_size, K) for config in TUNE_CONFIG_SPACE
     )
     max_buffer_num = max(config["buffer_num"] for config in TUNE_CONFIG_SPACE)
-    max_basic_stages = max(
+    max_stages = max(
         math.ceil(M / (config["BLOCK_SIZE_M"] * config["pvalue"]))
         for config in TUNE_CONFIG_SPACE
     )
     signal_size = signal_mem_elems(
-        world_size, max_buffer_num, basic_stages=max_basic_stages
+        world_size, max_buffer_num, stages=max_stages
     )
     peer_mem = ash.aclshmem_create_tensor(
         [peer_mem_size],

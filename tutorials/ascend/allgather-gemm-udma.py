@@ -27,19 +27,19 @@ def _align_page(nbytes: int) -> int:
     return -(-nbytes // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
 
 
-def signal_mem_elems(world_size: int, buffer_num: int, ncore: int | None = None, *, basic_stages: int | None = None) -> int:
-    """Size ready flags, remote credits and local completion flags for the selected layout."""
+def signal_mem_elems(
+    world_size: int,
+    buffer_num: int,
+    ncore=None,
+    *,
+    stages: int = 512,
+) -> int:
+    """Size stage ready flags, remote credits and local completion flags."""
     if ncore is None:
         ncore = driver.active.utils.get_aicore_num()
-    if basic_stages is not None:
-        release_slots = min(buffer_num, max(basic_stages - buffer_num, 0))
-        local_done_slots = release_slots * ncore if world_size > 1 else 0
-        return ((basic_stages + release_slots) * world_size + local_done_slots) * SIGNAL_STRIDE
-    nvec = driver.active.utils.get_aivector_core_num()
-    ready_stride = world_size + nvec
-    return (
-        buffer_num * (ready_stride + ncore + world_size * ncore)
-    ) * SIGNAL_STRIDE
+    release_slots = min(buffer_num, max(stages - buffer_num, 0))
+    local_done_slots = release_slots * ncore if world_size > 1 else 0
+    return ((stages + release_slots) * world_size + local_done_slots) * SIGNAL_STRIDE
 
 
 # ANSI color codes
@@ -48,6 +48,130 @@ RED = "\033[91m"
 RESET = "\033[0m"
 BOLD = "\033[1m"
 CYAN = "\033[96m"
+
+
+@triton.jit
+def _udma_send_stage(
+    a_ptr,
+    peer_mem_ptr,
+    signal_mem_ptr,
+    global_id_m,
+    num_loops_m,
+    rank,
+    rank_size,
+    buffer_num,
+    M,
+    K,
+    pid,
+    ncore,
+    buffer_row_size,
+    active_cores,
+    remote_consumed_offset,
+    rows_per_put,
+    pvalue: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    SIGNAL_STRIDE: tl.constexpr,
+):
+    dtype = tl.float16
+    buffer_id = global_id_m % buffer_num
+    gen = global_id_m // buffer_num + 1
+    actual_block_size_m = BLOCK_SIZE_M * pvalue
+    if global_id_m == num_loops_m - 1:
+        actual_block_size_m = M - global_id_m * BLOCK_SIZE_M * pvalue
+    for target_rank in range(pid, rank_size, ncore):
+        if target_rank != rank:
+            peer_mem_put_ptr = peer_mem_ptr
+            if global_id_m >= buffer_num:
+                # Every earlier use of this slot was a full stage.
+                remote_tok = dl.wait(
+                    signal_mem_ptr
+                    + (remote_consumed_offset + buffer_id * rank_size + target_rank) * SIGNAL_STRIDE,
+                    1,
+                    "sys",
+                    "acquire",
+                    waitValue=(gen - 1) * active_cores,
+                )
+                peer_mem_put_ptr = dl.consume_token(peer_mem_ptr, remote_tok)
+            # int64: buffer_row_size * K grows with rank_size and can
+            # exceed int32 for many cards (e.g. 128) and large K.
+            dst_base = (
+                buffer_id * buffer_row_size + rank * BLOCK_SIZE_M * pvalue
+            ).to(tl.int64) * K
+            src_base = (global_id_m * BLOCK_SIZE_M * pvalue).to(tl.int64) * K
+            for m_off in range(0, actual_block_size_m, rows_per_put):
+                chunk_rows = tl.minimum(
+                    rows_per_put, actual_block_size_m - m_off
+                )
+                libshmem_device.putmem_nbi_lowlevel(
+                    peer_mem_put_ptr + dst_base + m_off * K,
+                    a_ptr + src_base + m_off * K,
+                    chunk_rows * K * dtype.primitive_bitwidth // 8,
+                    target_rank,
+                    transport=libshmem_device.ACLSHMEM_TRANSPORT_UDMA,
+                )
+            libshmem_device.quiet_lowlevel(
+                target_rank, transport=libshmem_device.ACLSHMEM_TRANSPORT_UDMA
+            )
+            # Pack remote senders consecutively, omitting the receiver itself.
+            ready_slot = rank - (rank > target_rank).to(tl.int32)
+            dl.notify(
+                signal_mem_ptr + (global_id_m * rank_size + ready_slot) * SIGNAL_STRIDE,
+                target_rank,
+                signal=gen,
+                sig_op="set",
+            )
+
+
+@triton.jit
+def _udma_release_stage(
+    signal_mem_ptr,
+    global_id_m,
+    rank,
+    rank_size,
+    buffer_num,
+    pid,
+    ncore,
+    remote_consumed_offset,
+    local_done_offset,
+    SIGNAL_STRIDE: tl.constexpr,
+):
+    buffer_id = global_id_m % buffer_num
+    gen = global_id_m // buffer_num + 1
+    done_ptr = signal_mem_ptr + (local_done_offset + buffer_id * ncore + pid) * SIGNAL_STRIDE
+    token = dl.wait(done_ptr, 1, "sys", "acquire", waitValue=gen)
+    credit_ptr = dl.consume_token(signal_mem_ptr, token)
+    libshmem_device.quiet_lowlevel(
+        transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+    )
+    for sender_rank in range(rank_size):
+        if sender_rank != rank:
+            dl.notify(
+                credit_ptr
+                + (remote_consumed_offset + buffer_id * rank_size + rank) * SIGNAL_STRIDE,
+                sender_rank,
+                signal=1,
+                sig_op="add",
+            )
+
+
+@triton.jit
+def _notify_local_done(
+    tile_ptr,
+    signal_mem_ptr,
+    buffer_id,
+    gen,
+    rank,
+    pid,
+    ncore,
+    local_done_offset,
+    SIGNAL_STRIDE: tl.constexpr,
+):
+    # Use the first stored element of the last tile for the release
+    # dependency, without gathering from the full FP32 accumulator.
+    sample = tl.load(tile_ptr, volatile=True).to(tl.float32)
+    completed = sample.to(tl.int32, bitcast=True)
+    done_ptr = signal_mem_ptr + (local_done_offset + buffer_id * ncore + pid) * SIGNAL_STRIDE
+    dl.notify(dl.consume_token(done_ptr, completed), rank, signal=gen, sig_op="set")
 
 
 @triton.jit
@@ -106,73 +230,42 @@ def kernel_allgather_gemm(
             max_put_bytes = 8192 * 12544 * dtype.primitive_bitwidth // 8
             rows_per_put = max(max_put_bytes // (K * dtype.primitive_bitwidth // 8), 1)
             for global_id_m in range(num_loops_m):
-                buffer_id = global_id_m % buffer_num
-                gen = global_id_m // buffer_num + 1
-                actual_block_size_m = BLOCK_SIZE_M * pvalue
-                if global_id_m == num_loops_m - 1:
-                    actual_block_size_m = M - global_id_m * BLOCK_SIZE_M * pvalue
-                for target_rank in range(pid, rank_size, ncore):
-                    if target_rank != rank:
-                        peer_mem_put_ptr = peer_mem_ptr
-                        if global_id_m >= buffer_num:
-                            # Every earlier use of this slot was a full stage.
-                            remote_tok = dl.wait(
-                                signal_mem_ptr
-                                + (remote_consumed_offset + buffer_id * rank_size + target_rank) * SIGNAL_STRIDE,
-                                1,
-                                "sys",
-                                "acquire",
-                                waitValue=(gen - 1) * active_cores,
-                            )
-                            peer_mem_put_ptr = dl.consume_token(peer_mem_ptr, remote_tok)
-                        # int64: buffer_row_size * K grows with rank_size and can
-                        # exceed int32 for many cards (e.g. 128) and large K.
-                        dst_base = (
-                            buffer_id * buffer_row_size + rank * BLOCK_SIZE_M * pvalue
-                        ).to(tl.int64) * K
-                        src_base = (global_id_m * BLOCK_SIZE_M * pvalue).to(tl.int64) * K
-                        for m_off in range(0, actual_block_size_m, rows_per_put):
-                            chunk_rows = tl.minimum(
-                                rows_per_put, actual_block_size_m - m_off
-                            )
-                            libshmem_device.putmem_nbi_lowlevel(
-                                peer_mem_put_ptr + dst_base + m_off * K,
-                                a_ptr + src_base + m_off * K,
-                                chunk_rows * K * dtype.primitive_bitwidth // 8,
-                                target_rank,
-                                transport=libshmem_device.ACLSHMEM_TRANSPORT_UDMA,
-                            )
-                        libshmem_device.quiet_lowlevel(
-                            target_rank, transport=libshmem_device.ACLSHMEM_TRANSPORT_UDMA
-                        )
-                        # Pack remote senders consecutively, omitting the receiver itself.
-                        ready_slot = rank - (rank > target_rank).to(tl.int32)
-                        dl.notify(
-                            signal_mem_ptr + (global_id_m * rank_size + ready_slot) * SIGNAL_STRIDE,
-                            target_rank,
-                            signal=gen,
-                            sig_op="set",
-                        )
+                _udma_send_stage(
+                    a_ptr,
+                    peer_mem_ptr,
+                    signal_mem_ptr,
+                    global_id_m,
+                    num_loops_m,
+                    rank,
+                    rank_size,
+                    buffer_num,
+                    M,
+                    K,
+                    pid,
+                    ncore,
+                    buffer_row_size,
+                    active_cores,
+                    remote_consumed_offset,
+                    rows_per_put,
+                    pvalue,
+                    BLOCK_SIZE_M,
+                    SIGNAL_STRIDE,
+                )
         elif lane == 0 and pid < active_cores and rank_size > 1:
             for global_id_m in range(num_loops_m):
                 if global_id_m + buffer_num < num_loops_m:
-                    buffer_id = global_id_m % buffer_num
-                    gen = global_id_m // buffer_num + 1
-                    done_ptr = signal_mem_ptr + (local_done_offset + buffer_id * ncore + pid) * SIGNAL_STRIDE
-                    token = dl.wait(done_ptr, 1, "sys", "acquire", waitValue=gen)
-                    credit_ptr = dl.consume_token(signal_mem_ptr, token)
-                    libshmem_device.quiet_lowlevel(
-                        transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+                    _udma_release_stage(
+                        signal_mem_ptr,
+                        global_id_m,
+                        rank,
+                        rank_size,
+                        buffer_num,
+                        pid,
+                        ncore,
+                        remote_consumed_offset,
+                        local_done_offset,
+                        SIGNAL_STRIDE,
                     )
-                    for sender_rank in range(rank_size):
-                        if sender_rank != rank:
-                            dl.notify(
-                                credit_ptr
-                                + (remote_consumed_offset + buffer_id * rank_size + rank) * SIGNAL_STRIDE,
-                                sender_rank,
-                                signal=1,
-                                sig_op="add",
-                            )
 
     with ext.scope(core_mode="cube"):
         num_k_blocks = tl.cdiv(K, BLOCK_SIZE_K)
@@ -270,12 +363,17 @@ def kernel_allgather_gemm(
                 )
                 tl.store(c_ptrs, accumulator, mask=c_mask)
                 if global_id_m + buffer_num < num_loops_m and block_id + ncore >= total_tiles and rank_size > 1:
-                    # Use the first stored element of the last tile for the release
-                    # dependency, without gathering from the full FP32 accumulator.
-                    sample = tl.load(tile_ptr, volatile=True).to(tl.float32)
-                    completed = sample.to(tl.int32, bitcast=True)
-                    done_ptr = signal_mem_ptr + (local_done_offset + buffer_id * ncore + pid) * SIGNAL_STRIDE
-                    dl.notify(dl.consume_token(done_ptr, completed), rank, signal=gen, sig_op="set")
+                    _notify_local_done(
+                        tile_ptr,
+                        signal_mem_ptr,
+                        buffer_id,
+                        gen,
+                        rank,
+                        pid,
+                        ncore,
+                        local_done_offset,
+                        SIGNAL_STRIDE,
+                    )
 
 
 @triton.jit
@@ -316,164 +414,70 @@ def kernel_allgather_gemm_streamk(
     be zeroed before every launch).
     """
     dtype = tl.float16
-    subblock_idx = sub_vec_id()
+    lane = sub_vec_id()
     ncore = tl.num_programs(axis=0)
     pid = tl.program_id(axis=0)
     num_loops_m = tl.cdiv(M, BLOCK_SIZE_M * pvalue)
     num_loops_n = tl.cdiv(N, BLOCK_SIZE_N)
     buffer_row_size = BLOCK_SIZE_M * pvalue * rank_size
-    total_core = ncore + max(ncore - rank_size, 0)
-    ready_stride = rank_size + 2 * ncore
-    local_consumed_offset = buffer_num * ready_stride
-    remote_consumed_offset = local_consumed_offset + buffer_num * ncore
+    full_tiles = pvalue * num_loops_n * rank_size
+    full_dp_tiles = tl.minimum(DP_TILES, full_tiles)
+    full_work = full_dp_tiles + (full_tiles - full_dp_tiles) * K_SPLIT
+    active_cores = tl.minimum(full_work, ncore)
+    remote_consumed_offset = num_loops_m * rank_size
+    release_slots = tl.minimum(buffer_num, tl.maximum(num_loops_m - buffer_num, 0))
+    local_done_offset = remote_consumed_offset + release_slots * rank_size
+    max_put_bytes = 8192 * 12544 * dtype.primitive_bitwidth // 8
+    rows_per_put = max(max_put_bytes // (K * dtype.primitive_bitwidth // 8), 1)
+    num_k_blocks = tl.cdiv(K, BLOCK_SIZE_K)
+    slice_k = tl.cdiv(K, K_SPLIT)
+    max_k_tiles = tl.cdiv(slice_k, BLOCK_SIZE_K)
+
     for global_id_m in range(num_loops_m):
         buffer_id = global_id_m % buffer_num
         gen = global_id_m // buffer_num + 1
         actual_block_size_m = BLOCK_SIZE_M * pvalue
         if global_id_m == num_loops_m - 1:
             actual_block_size_m = M - global_id_m * BLOCK_SIZE_M * pvalue
-        num_k_blocks = tl.cdiv(K, BLOCK_SIZE_K)
-        comm_num_m_blocks = tl.cdiv(actual_block_size_m, COMM_BLOCK_SIZE_M)
-        comm_num_k_blocks = tl.cdiv(K, COMM_BLOCK_SIZE_K)
-        if subblock_idx == 1 and pid < rank_size:
-            max_put_bytes = 8192 * 12544 * dtype.primitive_bitwidth // 8
-            rows_per_put = max_put_bytes // (K * dtype.primitive_bitwidth // 8)
-            rows_per_put = max(rows_per_put, 1)
-            for target_rank in range(pid, rank_size, ncore):
-                if target_rank != rank:
-                    peer_mem_put_ptr = peer_mem_ptr
-                    if global_id_m >= buffer_num:
-                        remote_tok = dl.wait(
-                            signal_mem_ptr
-                            + (
-                                remote_consumed_offset
-                                + (buffer_id * rank_size + target_rank) * ncore
-                            )
-                            * SIGNAL_STRIDE,
-                            ncore,
-                            "sys",
-                            "acquire",
-                            waitValue=gen - 1,
-                        )
-                        peer_mem_put_ptr = dl.consume_token(peer_mem_ptr, remote_tok)
-                    # int64: buffer_row_size * K grows with rank_size and can
-                    # exceed int32 for many cards (e.g. 128) and large K.
-                    dst_base = (
-                        buffer_id * buffer_row_size + rank * BLOCK_SIZE_M * pvalue
-                    ).to(tl.int64) * K
-                    src_base = (global_id_m * BLOCK_SIZE_M * pvalue).to(tl.int64) * K
-                    for m_off in range(0, actual_block_size_m, rows_per_put):
-                        chunk_rows = tl.minimum(
-                            rows_per_put, actual_block_size_m - m_off
-                        )
-                        libshmem_device.putmem(
-                            peer_mem_put_ptr + dst_base + m_off * K,
-                            a_ptr + src_base + m_off * K,
-                            chunk_rows * K * dtype.primitive_bitwidth // 8,
-                            target_rank,
-                        )
-                    dl.notify(
-                        signal_mem_ptr
-                        + (buffer_id * ready_stride + rank) * SIGNAL_STRIDE,
-                        target_rank,
-                        signal=gen,
-                        sig_op="set",
-                    )
-        if subblock_idx == 0 or (subblock_idx == 1 and pid >= rank_size):
-            local_pid = pid
-            if subblock_idx == 1:
-                local_pid = ncore + pid - rank_size
-            peer_mem_local_ptr = peer_mem_ptr
-            if global_id_m >= buffer_num:
-                local_tok = dl.wait(
-                    signal_mem_ptr
-                    + (local_consumed_offset + buffer_id * ncore) * SIGNAL_STRIDE,
-                    ncore,
-                    "sys",
-                    "acquire",
-                    waitValue=gen - 1,
-                )
-                peer_mem_local_ptr = dl.consume_token(peer_mem_ptr, local_tok)
-            remote_ptr = dl.symm_at(peer_mem_local_ptr, rank)
-            for k in range(
-                local_pid, comm_num_m_blocks * comm_num_k_blocks, total_core
-            ):
-                block_id_m = k // comm_num_k_blocks
-                block_id_k = k % comm_num_k_blocks
-                comm_row_shape = tl.minimum(
-                    actual_block_size_m - block_id_m * COMM_BLOCK_SIZE_M,
-                    COMM_BLOCK_SIZE_M,
-                )
-                comm_offs_m = (
-                    tl.arange(0, COMM_BLOCK_SIZE_M)
-                    + block_id_m * COMM_BLOCK_SIZE_M
-                    + global_id_m * BLOCK_SIZE_M * pvalue
-                )
-                comm_offs_k = (
-                    tl.arange(0, COMM_BLOCK_SIZE_K) + block_id_k * COMM_BLOCK_SIZE_K
-                )
-                a_ptrs = a_ptr + (
-                    comm_offs_m[:, None] * stride_am + comm_offs_k[None, :] * stride_ak
-                )
-                peermem_comm_offs_m = (
-                    buffer_id * buffer_row_size
-                    + rank * BLOCK_SIZE_M * pvalue
-                    + block_id_m * COMM_BLOCK_SIZE_M
-                    + tl.arange(0, COMM_BLOCK_SIZE_M)
-                )
-                remote_ptrs = remote_ptr + (
-                    peermem_comm_offs_m[:, None] * stride_am
-                    + comm_offs_k[None, :] * stride_ak
-                )
-                comm_msk_m = comm_offs_m[:, None] < M
-                peermem_comm_msk_m = (
-                    peermem_comm_offs_m[:, None]
-                    < buffer_id * buffer_row_size
-                    + BLOCK_SIZE_M * rank * pvalue
-                    + block_id_m * COMM_BLOCK_SIZE_M
-                    + comm_row_shape
-                )
-                a = tl.load(
-                    a_ptrs, mask=(comm_offs_k[None, :] < K) & comm_msk_m, other=0.0
-                )
-                tl.store(
-                    remote_ptrs, a, mask=(comm_offs_k[None, :] < K) & peermem_comm_msk_m
-                )
-        libshmem_device.quiet_lowlevel(
-            transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
-        )
-        if subblock_idx == 0 or (subblock_idx == 1 and pid >= rank_size):
-            local_pid = pid
-            if subblock_idx == 1:
-                local_pid = ncore + pid - rank_size
-            dl.notify(
-                signal_mem_ptr
-                + (buffer_id * ready_stride + rank_size + local_pid) * SIGNAL_STRIDE,
+        if lane == 1 and pid < rank_size:
+            _udma_send_stage(
+                a_ptr,
+                peer_mem_ptr,
+                signal_mem_ptr,
+                global_id_m,
+                num_loops_m,
                 rank,
-                signal=gen,
-                sig_op="set",
+                rank_size,
+                buffer_num,
+                M,
+                K,
+                pid,
+                ncore,
+                buffer_row_size,
+                active_cores,
+                remote_consumed_offset,
+                rows_per_put,
+                pvalue,
+                BLOCK_SIZE_M,
+                SIGNAL_STRIDE,
             )
-            if pid == 0 and subblock_idx == 0:
-                dl.notify(
-                    signal_mem_ptr + (buffer_id * ready_stride + rank) * SIGNAL_STRIDE,
-                    rank,
-                    signal=gen,
-                    sig_op="set",
-                )
-        ready_token = dl.wait(
-            signal_mem_ptr + (buffer_id * ready_stride) * SIGNAL_STRIDE,
-            rank_size + total_core,
-            "sys",
-            "acquire",
-            waitValue=gen,
-        )
-        peer_mem_ready_ptr = dl.consume_token(peer_mem_ptr, ready_token)
-        signal_mem_ready_ptr = dl.consume_token(signal_mem_ptr, ready_token)
+        a_ready_ptr = a_ptr
+        peer_mem_ready_ptr = peer_mem_ptr
+        weights = b_ptr
+        if rank_size > 1:
+            ready_token = dl.wait(
+                signal_mem_ptr + global_id_m * rank_size * SIGNAL_STRIDE,
+                rank_size - 1,
+                "sys",
+                "acquire",
+                waitValue=gen,
+            )
+            a_ready_ptr = dl.consume_token(a_ptr, ready_token)
+            peer_mem_ready_ptr = dl.consume_token(peer_mem_ptr, ready_token)
+            weights = dl.consume_token(b_ptr, ready_token)
         num_tiles_m = tl.cdiv(actual_block_size_m, BLOCK_SIZE_M)
         tiles_per_group = num_tiles_m * num_loops_n * rank_size
         dp_tiles = tl.minimum(DP_TILES, tiles_per_group)
-        slice_k = tl.cdiv(K, K_SPLIT)
-        max_k_tiles = tl.cdiv(slice_k, BLOCK_SIZE_K)
         total_work = dp_tiles + (tiles_per_group - dp_tiles) * K_SPLIT
         for work_id in range(pid, total_work, ncore):
             is_dp = work_id < dp_tiles
@@ -491,13 +495,20 @@ def kernel_allgather_gemm_streamk(
                 BLOCK_SIZE_N,
             )
             rank_idx = block_id_m // num_tiles_m
-            block_id_m = rank_idx * pvalue + (block_id_m % num_tiles_m)
-            matmul_offs_am = (
+            tile_m = block_id_m % num_tiles_m
+            block_id_m = rank_idx * pvalue + tile_m
+            self_offs_am = (
+                global_id_m * BLOCK_SIZE_M * pvalue
+                + tile_m * BLOCK_SIZE_M
+                + tl.arange(0, BLOCK_SIZE_M)
+            ).to(tl.int64)
+            self_msk_am = self_offs_am[:, None] < M
+            peer_offs_am = (
                 buffer_id * buffer_row_size
                 + block_id_m * BLOCK_SIZE_M
                 + tl.arange(0, BLOCK_SIZE_M)
             ).to(tl.int64)
-            matmul_msk_am = matmul_offs_am[:, None] < (
+            peer_msk_am = peer_offs_am[:, None] < (
                 buffer_id * buffer_row_size
                 + BLOCK_SIZE_M * rank_idx * pvalue
                 + actual_block_size_m
@@ -507,61 +518,70 @@ def kernel_allgather_gemm_streamk(
             msk_n = offs_bn[None, :] < N
             accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
             for kt in range(k_iters):
-                offs_k = k_begin + kt * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
-                a_ptrs = peer_mem_ready_ptr + (
-                    matmul_offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
+                offs_k = (k_begin + kt * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)).to(
+                    tl.int64
                 )
-                b_ptrs = b_ptr + (
+                if rank_idx == rank:
+                    a = tl.load(
+                        a_ready_ptr + self_offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak,
+                        mask=(offs_k[None, :] < k_end) & self_msk_am,
+                        other=0.0,
+                    )
+                else:
+                    a = tl.load(
+                        peer_mem_ready_ptr + peer_offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak,
+                        mask=(offs_k[None, :] < k_end) & peer_msk_am,
+                        other=0.0,
+                    )
+                b_ptrs = weights + (
                     offs_k[:, None] * stride_bk + b_col_offs
-                )
-                a = tl.load(
-                    a_ptrs, mask=(offs_k[None, :] < k_end) & matmul_msk_am, other=0.0
                 )
                 b = tl.load(b_ptrs, mask=(offs_k[:, None] < k_end) & msk_n, other=0.0)
                 accumulator += tl.dot(a, b)
             tl.extra.cann.extension.compile_hint(
                 accumulator, "matmul_at_least_once"
             )
-            offs_cm = (
-                block_id_m // pvalue * M
-                + global_id_m * BLOCK_SIZE_M * pvalue
-                + (block_id_m % pvalue) * BLOCK_SIZE_M
-                + tl.arange(0, BLOCK_SIZE_M)
-            ).to(tl.int64)
-            offs_cn = block_id_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-            c_ptrs = (
-                c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+            first_row = (
+                rank_idx.to(tl.int64) * M + global_id_m * BLOCK_SIZE_M * pvalue
+                + tile_m * BLOCK_SIZE_M
             )
+            first_col = block_id_n.to(tl.int64) * BLOCK_SIZE_N
+            tile_ptr = c_ptr + first_row * stride_cm + first_col * stride_cn
+            rows = tl.arange(0, BLOCK_SIZE_M)
+            cols = tl.arange(0, BLOCK_SIZE_N)
+            offs_cm = first_row + rows
+            offs_cn = first_col + cols
+            c_ptrs = tile_ptr + stride_cm * rows[:, None] + stride_cn * cols[None, :]
             c_mask = (offs_cm[:, None] < M * (block_id_m // pvalue + 1)) & (
                 offs_cn[None, :] < N
             )
             tl.atomic_add(c_ptrs, accumulator, mask=c_mask)
-        if global_id_m + buffer_num < num_loops_m:
-            if subblock_idx == 0:
-                libshmem_device.quiet_lowlevel(
-                    transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
-                )
-                dl.notify(
-                    signal_mem_ready_ptr
-                    + (local_consumed_offset + buffer_id * ncore + pid) * SIGNAL_STRIDE,
+            if global_id_m + buffer_num < num_loops_m and work_id + ncore >= total_work and rank_size > 1:
+                _notify_local_done(
+                    tile_ptr,
+                    signal_mem_ptr,
+                    buffer_id,
+                    gen,
                     rank,
-                    signal=gen,
-                    sig_op="set",
+                    pid,
+                    ncore,
+                    local_done_offset,
+                    SIGNAL_STRIDE,
                 )
-                for sender_rank in range(rank_size):
-                    if sender_rank != rank:
-                        dl.notify(
-                            signal_mem_ready_ptr
-                            + (
-                                remote_consumed_offset
-                                + (buffer_id * rank_size + rank) * ncore
-                                + pid
-                            )
-                            * SIGNAL_STRIDE,
-                            sender_rank,
-                            signal=gen,
-                            sig_op="set",
-                        )
+        if global_id_m + buffer_num < num_loops_m and pid < active_cores and rank_size > 1:
+            if lane == 0:
+                _udma_release_stage(
+                    signal_mem_ptr,
+                    global_id_m,
+                    rank,
+                    rank_size,
+                    buffer_num,
+                    pid,
+                    ncore,
+                    remote_consumed_offset,
+                    local_done_offset,
+                    SIGNAL_STRIDE,
+                )
 
 
 @triton.jit
@@ -596,171 +616,90 @@ def kernel_allgather_gemm_b_full_load(
     BLOCK_SIZE_N spans the full N and BLOCK_SIZE_K covers the whole K, so the
     gathered A tile [BLOCK_SIZE_M, K] is dotted against the resident B in one
     shot (no K loop).  The whole B [K, N] is loaded ONCE per launch, outside
-    the outermost M-block-group loop, by the GEMM cores (subblock 0 + the
-    spare subblock-1 cores) that run the dots.
+    the outermost M-block-group loop, by the Cube cores that run the dots.
     """
     dtype = tl.float16
-    subblock_idx = sub_vec_id()
     ncore = tl.num_programs(axis=0)
     pid = tl.program_id(axis=0)
     num_loops_m = tl.cdiv(M, BLOCK_SIZE_M * pvalue)
     buffer_row_size = BLOCK_SIZE_M * pvalue * rank_size
-    total_core = ncore + max(ncore - rank_size, 0)
-    ready_stride = rank_size + 2 * ncore
-    local_consumed_offset = buffer_num * ready_stride
-    remote_consumed_offset = local_consumed_offset + buffer_num * ncore
-    offs_k = tl.arange(0, BLOCK_SIZE_K)
-    offs_n = tl.arange(0, BLOCK_SIZE_N)
-    b = tl.load(
-        b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn,
-        mask=(offs_k[:, None] < K) & (offs_n[None, :] < N),
-        other=0.0,
-    )
-    for global_id_m in range(num_loops_m):
-        buffer_id = global_id_m % buffer_num
-        gen = global_id_m // buffer_num + 1
-        actual_block_size_m = BLOCK_SIZE_M * pvalue
-        if global_id_m == num_loops_m - 1:
-            actual_block_size_m = M - global_id_m * BLOCK_SIZE_M * pvalue
-        comm_num_m_blocks = tl.cdiv(actual_block_size_m, COMM_BLOCK_SIZE_M)
-        comm_num_k_blocks = tl.cdiv(K, COMM_BLOCK_SIZE_K)
-        if subblock_idx == 1 and pid < rank_size:
+    active_cores = tl.minimum(pvalue * rank_size, ncore)
+    remote_consumed_offset = num_loops_m * rank_size
+    release_slots = tl.minimum(buffer_num, tl.maximum(num_loops_m - buffer_num, 0))
+    local_done_offset = remote_consumed_offset + release_slots * rank_size
+
+    with ext.scope(core_mode="vector"):
+        lane = sub_vec_id()
+        if lane == 1 and pid < rank_size:
             max_put_bytes = 8192 * 12544 * dtype.primitive_bitwidth // 8
-            rows_per_put = max_put_bytes // (K * dtype.primitive_bitwidth // 8)
-            rows_per_put = max(rows_per_put, 1)
-            for target_rank in range(pid, rank_size, ncore):
-                if target_rank != rank:
-                    peer_mem_put_ptr = peer_mem_ptr
-                    if global_id_m >= buffer_num:
-                        remote_tok = dl.wait(
-                            signal_mem_ptr
-                            + (
-                                remote_consumed_offset
-                                + (buffer_id * rank_size + target_rank) * ncore
-                            )
-                            * SIGNAL_STRIDE,
-                            ncore,
-                            "sys",
-                            "acquire",
-                            waitValue=gen - 1,
-                        )
-                        peer_mem_put_ptr = dl.consume_token(peer_mem_ptr, remote_tok)
-                    # int64: buffer_row_size * K grows with rank_size and can
-                    # exceed int32 for many cards (e.g. 128) and large K.
-                    dst_base = (
-                        buffer_id * buffer_row_size + rank * BLOCK_SIZE_M * pvalue
-                    ).to(tl.int64) * K
-                    src_base = (global_id_m * BLOCK_SIZE_M * pvalue).to(tl.int64) * K
-                    for m_off in range(0, actual_block_size_m, rows_per_put):
-                        chunk_rows = tl.minimum(
-                            rows_per_put, actual_block_size_m - m_off
-                        )
-                        libshmem_device.putmem(
-                            peer_mem_put_ptr + dst_base + m_off * K,
-                            a_ptr + src_base + m_off * K,
-                            chunk_rows * K * dtype.primitive_bitwidth // 8,
-                            target_rank,
-                        )
-                    dl.notify(
-                        signal_mem_ptr
-                        + (buffer_id * ready_stride + rank) * SIGNAL_STRIDE,
-                        target_rank,
-                        signal=gen,
-                        sig_op="set",
-                    )
-        if subblock_idx == 0 or (subblock_idx == 1 and pid >= rank_size):
-            local_pid = pid
-            if subblock_idx == 1:
-                local_pid = ncore + pid - rank_size
-            peer_mem_local_ptr = peer_mem_ptr
-            if global_id_m >= buffer_num:
-                local_tok = dl.wait(
-                    signal_mem_ptr
-                    + (local_consumed_offset + buffer_id * ncore) * SIGNAL_STRIDE,
+            rows_per_put = max(max_put_bytes // (K * dtype.primitive_bitwidth // 8), 1)
+            for global_id_m in range(num_loops_m):
+                _udma_send_stage(
+                    a_ptr,
+                    peer_mem_ptr,
+                    signal_mem_ptr,
+                    global_id_m,
+                    num_loops_m,
+                    rank,
+                    rank_size,
+                    buffer_num,
+                    M,
+                    K,
+                    pid,
                     ncore,
+                    buffer_row_size,
+                    active_cores,
+                    remote_consumed_offset,
+                    rows_per_put,
+                    pvalue,
+                    BLOCK_SIZE_M,
+                    SIGNAL_STRIDE,
+                )
+        elif lane == 0 and pid < active_cores and rank_size > 1:
+            for global_id_m in range(num_loops_m):
+                if global_id_m + buffer_num < num_loops_m:
+                    _udma_release_stage(
+                        signal_mem_ptr,
+                        global_id_m,
+                        rank,
+                        rank_size,
+                        buffer_num,
+                        pid,
+                        ncore,
+                        remote_consumed_offset,
+                        local_done_offset,
+                        SIGNAL_STRIDE,
+                    )
+
+    with ext.scope(core_mode="cube"):
+        offs_k = tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
+        offs_n = tl.arange(0, BLOCK_SIZE_N)
+        b = tl.load(
+            b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn,
+            mask=(offs_k[:, None] < K) & (offs_n[None, :] < N),
+            other=0.0,
+        )
+        for global_id_m in range(num_loops_m):
+            buffer_id = global_id_m % buffer_num
+            gen = global_id_m // buffer_num + 1
+            actual_block_size_m = BLOCK_SIZE_M * pvalue
+            if global_id_m == num_loops_m - 1:
+                actual_block_size_m = M - global_id_m * BLOCK_SIZE_M * pvalue
+            a_ready_ptr = a_ptr
+            peer_mem_ready_ptr = peer_mem_ptr
+            if rank_size > 1:
+                ready_token = dl.wait(
+                    signal_mem_ptr + global_id_m * rank_size * SIGNAL_STRIDE,
+                    rank_size - 1,
                     "sys",
                     "acquire",
-                    waitValue=gen - 1,
+                    waitValue=gen,
                 )
-                peer_mem_local_ptr = dl.consume_token(peer_mem_ptr, local_tok)
-            remote_ptr = dl.symm_at(peer_mem_local_ptr, rank)
-            for k in range(
-                local_pid, comm_num_m_blocks * comm_num_k_blocks, total_core
-            ):
-                block_id_m = k // comm_num_k_blocks
-                block_id_k = k % comm_num_k_blocks
-                comm_row_shape = tl.minimum(
-                    actual_block_size_m - block_id_m * COMM_BLOCK_SIZE_M,
-                    COMM_BLOCK_SIZE_M,
-                )
-                comm_offs_m = (
-                    tl.arange(0, COMM_BLOCK_SIZE_M)
-                    + block_id_m * COMM_BLOCK_SIZE_M
-                    + global_id_m * BLOCK_SIZE_M * pvalue
-                )
-                comm_offs_k = (
-                    tl.arange(0, COMM_BLOCK_SIZE_K) + block_id_k * COMM_BLOCK_SIZE_K
-                )
-                a_ptrs = a_ptr + (
-                    comm_offs_m[:, None] * stride_am + comm_offs_k[None, :] * stride_ak
-                )
-                peermem_comm_offs_m = (
-                    buffer_id * buffer_row_size
-                    + rank * BLOCK_SIZE_M * pvalue
-                    + block_id_m * COMM_BLOCK_SIZE_M
-                    + tl.arange(0, COMM_BLOCK_SIZE_M)
-                )
-                remote_ptrs = remote_ptr + (
-                    peermem_comm_offs_m[:, None] * stride_am
-                    + comm_offs_k[None, :] * stride_ak
-                )
-                comm_msk_m = comm_offs_m[:, None] < M
-                peermem_comm_msk_m = (
-                    peermem_comm_offs_m[:, None]
-                    < buffer_id * buffer_row_size
-                    + BLOCK_SIZE_M * rank * pvalue
-                    + block_id_m * COMM_BLOCK_SIZE_M
-                    + comm_row_shape
-                )
-                a = tl.load(
-                    a_ptrs, mask=(comm_offs_k[None, :] < K) & comm_msk_m, other=0.0
-                )
-                tl.store(
-                    remote_ptrs, a, mask=(comm_offs_k[None, :] < K) & peermem_comm_msk_m
-                )
-        libshmem_device.quiet_lowlevel(
-            transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
-        )
-        if subblock_idx == 0 or (subblock_idx == 1 and pid >= rank_size):
-            local_pid = pid
-            if subblock_idx == 1:
-                local_pid = ncore + pid - rank_size
-            dl.notify(
-                signal_mem_ptr
-                + (buffer_id * ready_stride + rank_size + local_pid) * SIGNAL_STRIDE,
-                rank,
-                signal=gen,
-                sig_op="set",
-            )
-            if pid == 0 and subblock_idx == 0:
-                dl.notify(
-                    signal_mem_ptr + (buffer_id * ready_stride + rank) * SIGNAL_STRIDE,
-                    rank,
-                    signal=gen,
-                    sig_op="set",
-                )
-        ready_token = dl.wait(
-            signal_mem_ptr + (buffer_id * ready_stride) * SIGNAL_STRIDE,
-            rank_size + total_core,
-            "sys",
-            "acquire",
-            waitValue=gen,
-        )
-        peer_mem_ready_ptr = dl.consume_token(peer_mem_ptr, ready_token)
-        signal_mem_ready_ptr = dl.consume_token(signal_mem_ptr, ready_token)
-        if subblock_idx == 0 or (subblock_idx == 1 and pid >= rank_size):
+                a_ready_ptr = dl.consume_token(a_ptr, ready_token)
+                peer_mem_ready_ptr = dl.consume_token(peer_mem_ptr, ready_token)
             num_tiles_m = tl.cdiv(actual_block_size_m, BLOCK_SIZE_M)
-            for block_id in range(pid, num_tiles_m * rank_size, ncore):
+            total_tiles = num_tiles_m * rank_size
+            for block_id in range(pid, total_tiles, ncore):
                 block_id_m, block_id_n = gemm_swizzle2d_Nz(
                     block_id,
                     rank_size * BLOCK_SIZE_M * num_tiles_m,
@@ -769,68 +708,71 @@ def kernel_allgather_gemm_b_full_load(
                     BLOCK_SIZE_N,
                 )
                 rank_idx = block_id_m // num_tiles_m
-                block_id_m = rank_idx * pvalue + (block_id_m % num_tiles_m)
-                matmul_offs_am = (
+                tile_m = block_id_m % num_tiles_m
+                block_id_m = rank_idx * pvalue + tile_m
+                self_offs_am = (
+                    global_id_m * BLOCK_SIZE_M * pvalue
+                    + tile_m * BLOCK_SIZE_M
+                    + tl.arange(0, BLOCK_SIZE_M)
+                ).to(tl.int64)
+                self_msk_am = self_offs_am[:, None] < M
+                peer_offs_am = (
                     buffer_id * buffer_row_size
                     + block_id_m * BLOCK_SIZE_M
                     + tl.arange(0, BLOCK_SIZE_M)
                 ).to(tl.int64)
-                matmul_msk_am = matmul_offs_am[:, None] < (
+                peer_msk_am = peer_offs_am[:, None] < (
                     buffer_id * buffer_row_size
                     + BLOCK_SIZE_M * rank_idx * pvalue
                     + actual_block_size_m
                 )
-                a = tl.load(
-                    peer_mem_ready_ptr
-                    + matmul_offs_am[:, None] * stride_am
-                    + offs_k[None, :] * stride_ak,
-                    mask=(offs_k[None, :] < K) & matmul_msk_am,
-                    other=0.0,
-                )
+                if rank_idx == rank:
+                    a = tl.load(
+                        a_ready_ptr
+                        + self_offs_am[:, None] * stride_am
+                        + offs_k[None, :] * stride_ak,
+                        mask=(offs_k[None, :] < K) & self_msk_am,
+                        other=0.0,
+                    )
+                else:
+                    a = tl.load(
+                        peer_mem_ready_ptr
+                        + peer_offs_am[:, None] * stride_am
+                        + offs_k[None, :] * stride_ak,
+                        mask=(offs_k[None, :] < K) & peer_msk_am,
+                        other=0.0,
+                    )
                 accumulator = tl.dot(a, b)
                 tl.extra.cann.extension.compile_hint(
                     accumulator, "matmul_at_least_once"
                 )
-                offs_cm = (
-                    block_id_m // pvalue * M
-                    + global_id_m * BLOCK_SIZE_M * pvalue
-                    + (block_id_m % pvalue) * BLOCK_SIZE_M
-                    + tl.arange(0, BLOCK_SIZE_M)
-                ).to(tl.int64)
-                offs_cn = block_id_n * BLOCK_SIZE_N + offs_n
-                c_ptrs = (
-                    c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+                first_row = (
+                    rank_idx.to(tl.int64) * M + global_id_m * BLOCK_SIZE_M * pvalue
+                    + tile_m * BLOCK_SIZE_M
                 )
+                first_col = block_id_n.to(tl.int64) * BLOCK_SIZE_N
+                tile_ptr = c_ptr + first_row * stride_cm + first_col * stride_cn
+                rows = tl.arange(0, BLOCK_SIZE_M)
+                cols = tl.arange(0, BLOCK_SIZE_N)
+                offs_cm = first_row + rows
+                offs_cn = first_col + cols
+                c_ptrs = tile_ptr + stride_cm * rows[:, None] + stride_cn * cols[None, :]
                 c_mask = (offs_cm[:, None] < M * (block_id_m // pvalue + 1)) & (
                     offs_cn[None, :] < N
                 )
                 tl.store(c_ptrs, accumulator, mask=c_mask)
-        if global_id_m + buffer_num < num_loops_m:
-            if subblock_idx == 0:
-                libshmem_device.quiet_lowlevel(
-                    transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
-                )
-                dl.notify(
-                    signal_mem_ready_ptr
-                    + (local_consumed_offset + buffer_id * ncore + pid) * SIGNAL_STRIDE,
-                    rank,
-                    signal=gen,
-                    sig_op="set",
-                )
-                for sender_rank in range(rank_size):
-                    if sender_rank != rank:
-                        dl.notify(
-                            signal_mem_ready_ptr
-                            + (
-                                remote_consumed_offset
-                                + (buffer_id * rank_size + rank) * ncore
-                                + pid
-                            )
-                            * SIGNAL_STRIDE,
-                            sender_rank,
-                            signal=gen,
-                            sig_op="set",
-                        )
+                if global_id_m + buffer_num < num_loops_m and block_id + ncore >= total_tiles and rank_size > 1:
+                    _notify_local_done(
+                        tile_ptr,
+                        signal_mem_ptr,
+                        buffer_id,
+                        gen,
+                        rank,
+                        pid,
+                        ncore,
+                        local_done_offset,
+                        SIGNAL_STRIDE,
+                    )
 
 
 _LAUNCH = {
@@ -885,11 +827,10 @@ def launch_allgather_gemm(
     M, K = A.shape
     _, N = B.shape
     ncore = driver.active.utils.get_aicore_num()
-    if template == "basic":
-        stages = triton.cdiv(M, BLOCK_SIZE_M * pvalue)
-        required = signal_mem_elems(rank_size, buffer_num, ncore, basic_stages=stages)
-        if signal_mem.numel() < required:
-            raise ValueError(f"basic needs {required} signal elements for {stages} stages")
+    stages = triton.cdiv(M, BLOCK_SIZE_M * pvalue)
+    required = signal_mem_elems(rank_size, buffer_num, ncore, stages=stages)
+    if signal_mem.numel() < required:
+        raise ValueError(f"{template} needs {required} signal elements for {stages} stages")
     kernel = _LAUNCH[template]
     if template == "b_full_load":
         if BLOCK_SIZE_M * BLOCK_SIZE_K * 4 + BLOCK_SIZE_N * BLOCK_SIZE_K * 2 > 512 * 1024:
@@ -934,7 +875,7 @@ def launch_allgather_gemm(
             unit_flag=unit_flag,
         )
         return
-    
+
     kernel[ncore, 1, 1](
         A,
         B,
@@ -962,7 +903,7 @@ def launch_allgather_gemm(
         SIGNAL_STRIDE,
         limit_auto_multi_buffer_of_local_buffer=limit_auto_multi_buffer,
         unit_flag=unit_flag,
-        disable_auto_inject_block_sync=(template == "basic"),
+        disable_auto_inject_block_sync=True,
     )
 
 
@@ -1070,7 +1011,7 @@ def symmetric_memory_size(world_size, M, K, buffer_num=2) -> int:
     """Return the aligned ACLSHMEM heap capacity one GEMM case needs."""
     peer_bytes = _align_page(_peer_mem_elems(M, K, world_size) * 2)
     signal_bytes = _align_page(
-        signal_mem_elems(world_size, buffer_num, basic_stages=triton.cdiv(M, min(128, M) * 4)) * SIGNAL_DTYPE.itemsize
+        signal_mem_elems(world_size, buffer_num, stages=triton.cdiv(M, min(128, M) * 4)) * SIGNAL_DTYPE.itemsize
     )
     return peer_bytes + signal_bytes
 
@@ -1113,7 +1054,7 @@ def run_test_case(M, N, K, pe, world_size, dtype):
     pvalue = 4
     # Calculate peer_mem and signal_mem sizes based on world_size
     peer_mem_size = _peer_mem_elems(M, K, world_size)
-    signal_size = signal_mem_elems(world_size, buffer_num, basic_stages=triton.cdiv(M, BLOCK_SIZE_M * pvalue))
+    signal_size = signal_mem_elems(world_size, buffer_num, stages=triton.cdiv(M, BLOCK_SIZE_M * pvalue))
     peer_mem = ash.aclshmem_create_tensor(
         [peer_mem_size],
         dtype=dtype,
