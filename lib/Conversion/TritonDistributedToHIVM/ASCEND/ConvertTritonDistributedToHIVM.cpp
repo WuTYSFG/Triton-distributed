@@ -21,6 +21,7 @@
  */
 #include "TritonDistributed/Conversion/TritonDistributedToHIVM/Passes.h"
 #include "TritonDistributed/Dialect/Distributed/IR/Dialect.h"
+#include "ascend/include/TritonControlFlowOpt/BlockPtrDecompose.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -103,6 +104,18 @@ struct ConvertTritonDistributedToHIVM
       });
       mod->removeAttr("distributed.core_ratio");
     }
+
+    // Attach the token to the scalar base at the consume site, preserving
+    // the current block shape, strides, offsets and order.
+    auto hasBlockConsume = mod.walk([](distributed::ConsumeTokenOp op) {
+      return isTensorPointerType(op.getInput().getType())
+                 ? WalkResult::interrupt()
+                 : WalkResult::advance();
+    });
+    if (hasBlockConsume.wasInterrupted() &&
+        failed(controlflow::rewriteBlockPtrBaseOps(
+            mod, distributed::ConsumeTokenOp::getOperationName())))
+      return signalPassFailure();
 
     // Populate patterns to convert distributed ops to hivm.custom
     mlir::triton::ASCEND::populateDistributedOpToHIVMPatterns(patterns,

@@ -22,7 +22,7 @@ TRITON_ASCEND_PLUGIN_DIR := $(PROJECT_ROOT)/3rdparty/triton-ascend/third_party/a
 else
 # master / main / default
 LLVM_COMMIT_PINNED := f6ded0be897e2878612dd903f7e8bb85448269e5
-LLVM_PATCH_URL_PINNED := https://raw.githubusercontent.com/triton-lang/triton-ascend/2e69438a0a41a00ab72c7d46b44d97092cf2362c/third_party/ascend/patch/llvm_patch_f6ded0b.patch
+LLVM_PATCH_URL_PINNED := https://raw.githubusercontent.com/triton-lang/triton-ascend/08b42984236ccf6687cacd3fb9b62c07b722cd9b/third_party/ascend/patch/llvm_patch_f6ded0b.patch
 TRITON_ASCEND_PLUGIN_DIR :=
 endif
 
