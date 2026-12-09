@@ -66,7 +66,8 @@ def run_test_case(shape, pe, world_size, dtype):
     peer_mem_size = peer_staging_elems(
         BLOCK_SIZE_M, BLOCK_SIZE_K, K, world_size, BUFFER_NUM, PVALUE
     )
-    signal_size = tut.signal_mem_elems(world_size, BUFFER_NUM)
+    stages = -(-M // (BLOCK_SIZE_M * PVALUE))
+    signal_size = tut.signal_mem_elems(world_size, BUFFER_NUM, stages=stages)
     peer_mem = ash.aclshmem_create_tensor(
         [peer_mem_size],
         dtype=dtype,
@@ -170,8 +171,12 @@ if __name__ == "__main__":
             )
     dist.barrier()
 
+    max_stages = max(
+        -(-shape[0] // (BLOCK_SIZE_M * PVALUE)) for shape in selected
+    )
     signal_bytes = tut._align_page(
-        tut.signal_mem_elems(world_size, BUFFER_NUM) * tut.SIGNAL_DTYPE.itemsize
+        tut.signal_mem_elems(world_size, BUFFER_NUM, stages=max_stages)
+        * tut.SIGNAL_DTYPE.itemsize
     )
     max_required = (
         max(
