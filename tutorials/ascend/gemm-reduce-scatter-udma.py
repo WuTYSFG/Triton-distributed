@@ -311,135 +311,61 @@ def kernel_gemm_reduce_scatter_streamk(
         # 本轮 DP / tail tile 数量
         batch_dp = tl.maximum(0, tl.minimum(batch_std_tiles, DP_TILES - batch_start_tile))
         batch_tail = batch_std_tiles - batch_dp
-        batch_total_work = batch_dp + batch_tail * K_SPLIT  # 本轮总工作单元数
 
         # ---------------- Stage 1: GEMM 全量写入 C_local ----------------
-        for work_idx in range(pid, batch_total_work, ncore):
+        # DP and tail run in separate loops so the dot scf.for is not nested
+        # inside a data-dependent scf.if (TritonIR->Linalg conversion bug).
+        for work_idx in range(pid, batch_dp, ncore):
             # 计算当前 tile 在本轮标准区中的位置 pos，以及对应全局 tile ID
-            if work_idx < batch_dp:
-                # DP tile
-                pos = work_idx
-                global_tile_id = batch_start_tile + pos
-                slot_elem = global_tile_id  # 标准区槽位
+            # DP tile
+            pos = work_idx
+            global_tile_id = batch_start_tile + pos
+            slot_elem = global_tile_id  # 标准区槽位
 
-                rank_idx = pos // num_tile_per_rank
-                block_id_local = pos % num_tile_per_rank
-                tile_in_rank = global_id * per_rank_per_round + block_id_local
+            rank_idx = pos // num_tile_per_rank
+            block_id_local = pos % num_tile_per_rank
+            tile_in_rank = global_id * per_rank_per_round + block_id_local
 
-                block_id_m, block_id_n = gemm_swizzle2d_Nz(
-                    tile_in_rank, m_per_rank, N,
-                    BLOCK_SIZE_M, BLOCK_SIZE_N,
-                )
+            block_id_m, block_id_n = gemm_swizzle2d_Nz(
+                tile_in_rank, m_per_rank, N,
+                BLOCK_SIZE_M, BLOCK_SIZE_N,
+            )
 
-                matmul_offs_am = (
-                    m_per_rank * rank_idx
-                    + block_id_m * BLOCK_SIZE_M
-                    + tl.arange(0, BLOCK_SIZE_M)
-                )
-                matmul_msk_am = matmul_offs_am[:, None] < (m_per_rank * (rank_idx + 1))
-                offs_bn = block_id_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-                msk_n = offs_bn[None, :] < N
+            matmul_offs_am = (
+                m_per_rank * rank_idx
+                + block_id_m * BLOCK_SIZE_M
+                + tl.arange(0, BLOCK_SIZE_M)
+            )
+            matmul_msk_am = matmul_offs_am[:, None] < (m_per_rank * (rank_idx + 1))
+            offs_bn = block_id_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+            msk_n = offs_bn[None, :] < N
 
-                accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-                num_k_blocks = tl.cdiv(K, BLOCK_SIZE_K)
-                for block_id_k in range(num_k_blocks):
-                    offs_kk = block_id_k * BLOCK_SIZE_K + offs_k
-                    a_ptrs = a_ptr + matmul_offs_am[:, None] * stride_am + offs_kk[None, :] * stride_ak
-                    b_ptrs = b_ptr + offs_kk[:, None] * stride_bk + offs_bn[None, :] * stride_bn
-                    a = tl.load(a_ptrs, mask=(offs_kk[None, :] < K) & matmul_msk_am, other=0.0)
-                    b = tl.load(b_ptrs, mask=(offs_kk[:, None] < K) & msk_n, other=0.0)
-                    accumulator += tl.dot(a, b)
-                tl.extra.cann.extension.compile_hint(accumulator, "matmul_at_least_once")
-                c_part = accumulator
-                offs_c_local_mem_m = (
-                    slot_elem * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-                )
-                offs_cl_n = tl.arange(0, BLOCK_SIZE_N)
-                cl_ptr = (C_local_ptr + offs_c_local_mem_m[:, None] * BLOCK_SIZE_N + offs_cl_n[None, :])
-                tl.store(cl_ptr, c_part)
-                # DP tile is written once; mark all K_SPLIT sub-slots ready so
-                # the owner's uniform `num_tile_per_rank * K_SPLIT` wait passes.
-                libshmem_device.quiet_lowlevel(
-                    transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
-                )
-                # The self slice is covered by barrier_all_vec(), so a rank does
-                # not notify itself; only peers need the ready flag.
-                if rank_idx != rank:
-                    for dp_ks in range(K_SPLIT):
-                        dl.notify(
-                            signal_mem_ptr
-                            + (
-                                (global_id * rank_size + rank)
-                                * max_tiles_per_rank
-                                * K_SPLIT
-                                + block_id_local * K_SPLIT
-                                + dp_ks
-                            )
-                            * SIGNAL_STRIDE,
-                            tl.cast(rank_idx, tl.int32),
-                            signal=1,
-                            sig_op="set",
-                        )
-
-            else:
-                # Tail tile（K 分片）
-                sk_idx = work_idx - batch_dp
-                tail_in_batch = sk_idx // K_SPLIT
-                ks = sk_idx % K_SPLIT
-                pos = batch_dp + tail_in_batch
-                global_tile_id = batch_start_tile + pos
-                # 原子累加：K 分片 partial 直接 atomic_add 到标准区槽位
-
-                k_begin = ks * slice_k
-                k_end = tl.minimum(k_begin + slice_k, K)
-
-                rank_idx = pos // num_tile_per_rank
-                block_id_local = pos % num_tile_per_rank
-                tile_in_rank = global_id * per_rank_per_round + block_id_local
-
-                block_id_m, block_id_n = gemm_swizzle2d_Nz(
-                    tile_in_rank, m_per_rank, N,
-                    BLOCK_SIZE_M, BLOCK_SIZE_N,
-                )
-
-                matmul_offs_am = (
-                    m_per_rank * rank_idx
-                    + block_id_m * BLOCK_SIZE_M
-                    + tl.arange(0, BLOCK_SIZE_M)
-                )
-                matmul_msk_am = matmul_offs_am[:, None] < (m_per_rank * (rank_idx + 1))
-                offs_bn = block_id_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-                msk_n = offs_bn[None, :] < N
-
-                accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-                for kt in range(max_k_tiles):
-                    offs_kk = k_begin + kt * BLOCK_SIZE_K + offs_k
-                    a_ptrs = a_ptr + matmul_offs_am[:, None] * stride_am + offs_kk[None, :] * stride_ak
-                    b_ptrs = b_ptr + offs_kk[:, None] * stride_bk + offs_bn[None, :] * stride_bn
-                    a = tl.load(a_ptrs, mask=(offs_kk[None, :] < k_end) & matmul_msk_am, other=0.0)
-                    b = tl.load(b_ptrs, mask=(offs_kk[:, None] < k_end) & msk_n, other=0.0)
-                    accumulator += tl.dot(a, b)
-
-                tl.extra.cann.extension.compile_hint(accumulator, "matmul_at_least_once")
-                c_part = accumulator
-
-                # K 分片乘法结果：原子累加到标准区槽位（global_tile_id）
-                offs_c_local_mem_m = (
-                    global_tile_id * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-                )
-                offs_cl_n = tl.arange(0, BLOCK_SIZE_N)
-                cl_ptr = (C_local_ptr + offs_c_local_mem_m[:, None] * BLOCK_SIZE_N + offs_cl_n[None, :])
-                tl.atomic_add(cl_ptr, c_part)
-                # A tail tile is accumulated by K_SPLIT partials.  Each partial
-                # publishes its own (tile, ks) sub-slot once its atomic_add is
-                # visible; the owner waits for all K_SPLIT sub-slots, so no
-                # atomic counter / conditional notify is needed.
-                libshmem_device.quiet_lowlevel(
-                    transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
-                )
-                # The self slice is covered by barrier_all_vec(), so a rank does
-                # not notify itself; only peers need the ready flag.
-                if rank_idx != rank:
+            accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+            num_k_blocks = tl.cdiv(K, BLOCK_SIZE_K)
+            for block_id_k in range(num_k_blocks):
+                offs_kk = block_id_k * BLOCK_SIZE_K + offs_k
+                a_ptrs = a_ptr + matmul_offs_am[:, None] * stride_am + offs_kk[None, :] * stride_ak
+                b_ptrs = b_ptr + offs_kk[:, None] * stride_bk + offs_bn[None, :] * stride_bn
+                a = tl.load(a_ptrs, mask=(offs_kk[None, :] < K) & matmul_msk_am, other=0.0)
+                b = tl.load(b_ptrs, mask=(offs_kk[:, None] < K) & msk_n, other=0.0)
+                accumulator += tl.dot(a, b)
+            tl.extra.cann.extension.compile_hint(accumulator, "matmul_at_least_once")
+            c_part = accumulator
+            offs_c_local_mem_m = (
+                slot_elem * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+            )
+            offs_cl_n = tl.arange(0, BLOCK_SIZE_N)
+            cl_ptr = (C_local_ptr + offs_c_local_mem_m[:, None] * BLOCK_SIZE_N + offs_cl_n[None, :])
+            tl.store(cl_ptr, c_part)
+            # DP tile is written once; mark all K_SPLIT sub-slots ready so
+            # the owner's uniform `num_tile_per_rank * K_SPLIT` wait passes.
+            libshmem_device.quiet_lowlevel(
+                transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+            )
+            # The self slice is covered by barrier_all_vec(), so a rank does
+            # not notify itself; only peers need the ready flag.
+            if rank_idx != rank:
+                for dp_ks in range(K_SPLIT):
                     dl.notify(
                         signal_mem_ptr
                         + (
@@ -447,13 +373,86 @@ def kernel_gemm_reduce_scatter_streamk(
                             * max_tiles_per_rank
                             * K_SPLIT
                             + block_id_local * K_SPLIT
-                            + ks
+                            + dp_ks
                         )
                         * SIGNAL_STRIDE,
                         tl.cast(rank_idx, tl.int32),
                         signal=1,
                         sig_op="set",
                     )
+
+        for sk_idx in range(pid, batch_tail * K_SPLIT, ncore):
+            # Tail tile（K 分片）
+            tail_in_batch = sk_idx // K_SPLIT
+            ks = sk_idx % K_SPLIT
+            pos = batch_dp + tail_in_batch
+            global_tile_id = batch_start_tile + pos
+            # 原子累加：K 分片 partial 直接 atomic_add 到标准区槽位
+
+            k_begin = ks * slice_k
+            k_end = tl.minimum(k_begin + slice_k, K)
+
+            rank_idx = pos // num_tile_per_rank
+            block_id_local = pos % num_tile_per_rank
+            tile_in_rank = global_id * per_rank_per_round + block_id_local
+
+            block_id_m, block_id_n = gemm_swizzle2d_Nz(
+                tile_in_rank, m_per_rank, N,
+                BLOCK_SIZE_M, BLOCK_SIZE_N,
+            )
+
+            matmul_offs_am = (
+                m_per_rank * rank_idx
+                + block_id_m * BLOCK_SIZE_M
+                + tl.arange(0, BLOCK_SIZE_M)
+            )
+            matmul_msk_am = matmul_offs_am[:, None] < (m_per_rank * (rank_idx + 1))
+            offs_bn = block_id_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+            msk_n = offs_bn[None, :] < N
+
+            accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+            for kt in range(max_k_tiles):
+                offs_kk = k_begin + kt * BLOCK_SIZE_K + offs_k
+                a_ptrs = a_ptr + matmul_offs_am[:, None] * stride_am + offs_kk[None, :] * stride_ak
+                b_ptrs = b_ptr + offs_kk[:, None] * stride_bk + offs_bn[None, :] * stride_bn
+                a = tl.load(a_ptrs, mask=(offs_kk[None, :] < k_end) & matmul_msk_am, other=0.0)
+                b = tl.load(b_ptrs, mask=(offs_kk[:, None] < k_end) & msk_n, other=0.0)
+                accumulator += tl.dot(a, b)
+
+            tl.extra.cann.extension.compile_hint(accumulator, "matmul_at_least_once")
+            c_part = accumulator
+
+            # K 分片乘法结果：原子累加到标准区槽位（global_tile_id）
+            offs_c_local_mem_m = (
+                global_tile_id * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+            )
+            offs_cl_n = tl.arange(0, BLOCK_SIZE_N)
+            cl_ptr = (C_local_ptr + offs_c_local_mem_m[:, None] * BLOCK_SIZE_N + offs_cl_n[None, :])
+            tl.atomic_add(cl_ptr, c_part)
+            # A tail tile is accumulated by K_SPLIT partials.  Each partial
+            # publishes its own (tile, ks) sub-slot once its atomic_add is
+            # visible; the owner waits for all K_SPLIT sub-slots, so no
+            # atomic counter / conditional notify is needed.
+            libshmem_device.quiet_lowlevel(
+                transport=libshmem_device.ACLSHMEM_TRANSPORT_MTE
+            )
+            # The self slice is covered by barrier_all_vec(), so a rank does
+            # not notify itself; only peers need the ready flag.
+            if rank_idx != rank:
+                dl.notify(
+                    signal_mem_ptr
+                    + (
+                        (global_id * rank_size + rank)
+                        * max_tiles_per_rank
+                        * K_SPLIT
+                        + block_id_local * K_SPLIT
+                        + ks
+                    )
+                    * SIGNAL_STRIDE,
+                    tl.cast(rank_idx, tl.int32),
+                    signal=1,
+                    sig_op="set",
+                )
 
         # ---------------- Stage 3: Reduce-Scatter ----------------
         if subblock_idx == 0:
