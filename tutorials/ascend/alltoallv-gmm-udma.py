@@ -7,7 +7,8 @@ remote dispatch, local copy, ready waits and grouped GEMM. The caller initialize
 the unused output tail once for each fixed route.
 The caller resets signals between globally completed invocations. GEMM uses
 expert-local gemm_swizzle2d scheduling with a default offset of 7.
-Batch verification and event timing live in test/ascend/alltoallv-gmm-udma.py.
+The kernel splits into a Vector scope (dispatch) and a Cube scope (GEMM on every program).
+Batch verification and event timing live in python/triton_dist/test/ascend/alltoallv-gmm-udma.py.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ import torch_npu
 import triton
 import triton.language as tl
 from triton.runtime import driver
-from triton.language.extra.cann.extension import sub_vec_id
+import triton.language.extra.cann.extension as al
 import triton_dist
 import triton_dist.language as dl
 from triton_dist.language.extra.ascend import libaclshmem_device
@@ -314,15 +315,159 @@ def _clear_ready_signals(ready_signals: torch.Tensor) -> None:
 # putmem_nbi calls.
 UDMA_MAX_BYTES = 256 * 1024 * 1024
 
-@triton_dist.jit(do_not_specialize=["total_tiles"])
-def _alltoallv_gmm_single_kernel(
+# Compile options of the fused kernel. The Cube and the Vector sub-cores run
+# concurrently and hand data over through the readiness protocol only, so the
+# compiler must not inject automatic Cube/Vector block syncs between them.
+KERNEL_OPTIONS = dict(
+    enable_dynamic_cv_pipeline=False,
+    enable_mixed_cv=True,
+    compile_mode="simd",
+    disable_auto_inject_block_sync=True,
+)
+
+
+@triton.jit
+def _alltoallv_copy_local(
     activations,
     grouped_input,
-    weights,
-    output,
     source_rows,
     dst_rows,
     expert_rows,
+    ready_signals,
+    rank_id: tl.constexpr,
+    world_size: tl.constexpr,
+    experts_per_rank: tl.constexpr,
+    publish_group: tl.constexpr,
+    first_group: tl.constexpr,
+    num_groups: tl.constexpr,
+    k: tl.constexpr,
+    signal_stride: tl.constexpr,
+    copy_chunk: tl.constexpr,
+):
+    """AIV0: copy this rank's own rows into the GEMM layout, one publish group per program.
+
+    Program g copies publish group g (strided by the program count) straight into
+    the [expert][source] GEMM layout.  A rank cannot write to itself over UDMA,
+    so this is the vector path.  Exactly one program owns a group, so the program
+    that copied a group is also the only one that announces it.
+    """
+    program = tl.program_id(0)
+    for group in range(program, num_groups, tl.num_programs(0)):
+        first = tl.where(group == 0, 0, first_group + (group - 1) * publish_group)
+        end = tl.where(group == 0, first_group, first + publish_group)
+        end = tl.minimum(end, experts_per_rank)
+        for offset in range(publish_group):
+            local_expert = first + offset
+            if local_expert < end:
+                table = rank_id * experts_per_rank + local_expert
+                rows = tl.load(expert_rows + table)
+                if rows > 0:
+                    total = rows * k
+                    source_base = tl.load(source_rows + table) * k
+                    direct_base = tl.load(dst_rows + table) * k
+                    full = (total // copy_chunk) * copy_chunk
+                    for begin in range(0, full, copy_chunk):
+                        offsets = begin + tl.arange(0, copy_chunk)
+                        values = tl.load(activations + source_base + offsets)
+                        tl.store(grouped_input + direct_base + offsets, values)
+                    if full < total:
+                        offsets = full + tl.arange(0, copy_chunk)
+                        copy_mask = offsets < total
+                        values = tl.load(
+                            activations + source_base + offsets,
+                            mask=copy_mask, other=0.0,
+                        )
+                        tl.store(
+                            grouped_input + direct_base + offsets,
+                            values, mask=copy_mask,
+                        )
+        # The copied rows must be complete before the readiness signal is set.
+        libaclshmem_device.quiet_lowlevel(
+            transport=libaclshmem_device.ACLSHMEMTransport.MTE
+        )
+        # This group's own-source slot: setting it releases the receiver's tiles.
+        dl.notify(
+            ready_signals
+            + ((rank_id * num_groups + group) * world_size + rank_id)
+            * signal_stride,
+            rank_id,
+            1, sig_op="set", comm_scope="intra_node",
+        )
+
+
+@triton.jit
+def _alltoallv_send_peer(
+    activations,
+    grouped_input,
+    source_rows,
+    dst_rows,
+    expert_rows,
+    ready_signals,
+    rank_id: tl.constexpr,
+    world_size: tl.constexpr,
+    experts_per_rank: tl.constexpr,
+    publish_group: tl.constexpr,
+    first_group: tl.constexpr,
+    num_groups: tl.constexpr,
+    k: tl.constexpr,
+    signal_stride: tl.constexpr,
+    element_bytes: tl.constexpr,
+    max_put_elements: tl.constexpr,
+):
+    """AIV1: one issuer per remote rank, shipping publish groups in order.
+
+    Program p owns the p-th remote rank (this rank is skipped), which keeps
+    exactly one issuer per (source, destination).  Each group's runs are put
+    over UDMA, ONE quiet drains them, and only then is that group's readiness
+    slot set, so the receiver never observes a half-landed group.
+    """
+    program = tl.program_id(0)
+    destination_rank = program + (program >= rank_id)
+    for group in range(num_groups):
+        first = tl.where(group == 0, 0, first_group + (group - 1) * publish_group)
+        end = tl.where(group == 0, first_group, first + publish_group)
+        end = tl.minimum(end, experts_per_rank)
+        for offset in range(publish_group):
+            local_expert = first + offset
+            if local_expert < end:
+                table = destination_rank * experts_per_rank + local_expert
+                rows = tl.load(expert_rows + table)
+                if rows > 0:
+                    total = rows * k
+                    source_base = tl.load(source_rows + table) * k
+                    direct_base = tl.load(dst_rows + table) * k
+                    # Long runs are split into bounded UDMA requests.
+                    # TODO: add multi-qp optimization
+                    for begin in range(0, total, max_put_elements):
+                        count = tl.minimum(total - begin, max_put_elements)
+                        libaclshmem_device.putmem_nbi(
+                            grouped_input + direct_base + begin,
+                            activations + source_base + begin,
+                            count * element_bytes,
+                            destination_rank,
+                        )
+        # Drain this group before announcing it: the UDMA writes must be
+        # complete before the ready signal becomes visible to the receiver.
+        libaclshmem_device.quiet_lowlevel(
+            destination_rank,
+            transport=libaclshmem_device.ACLSHMEMTransport.UDMA,
+        )
+        # One readiness slot per (group, source rank). Setting it releases the
+        # receiver's tiles that belong to this group.
+        dl.notify(
+            ready_signals
+            + ((destination_rank * num_groups + group) * world_size + rank_id)
+            * signal_stride,
+            destination_rank,
+            1, sig_op="set", comm_scope="intra_node",
+        )
+
+
+@triton.jit
+def _alltoallv_gemm_cube(
+    grouped_input,
+    weights,
+    output,
     expert_of_tile,
     tile_start_of_tile,
     row_start_of_tile,
@@ -332,136 +477,28 @@ def _alltoallv_gmm_single_kernel(
     ready_signals,
     total_tiles,
     rank_id: tl.constexpr,
-    world_size: tl.constexpr,
-    experts_per_rank: tl.constexpr,
-    publish_group: tl.constexpr,
     first_group: tl.constexpr,
+    publish_group: tl.constexpr,
     num_groups: tl.constexpr,
+    world_size: tl.constexpr,
     k: tl.constexpr,
     n: tl.constexpr,
     signal_stride: tl.constexpr,
-    element_bytes: tl.constexpr,
-    dispatch_block_m: tl.constexpr,
-    dispatch_block_k: tl.constexpr,
     block_m: tl.constexpr,
     block_n: tl.constexpr,
     block_k: tl.constexpr,
     num_n_tiles: tl.constexpr,
-    max_put_elements: tl.constexpr,
 ):
-    """Dispatch/copy -> per-group readiness -> per-tile wait -> persistent GEMM.
+    """Cube: persistent grouped GEMM over the whole tile space of every program.
 
-    One AIV1 program owns one destination, which keeps exactly one issuer per
-    (source, destination): a second issuer for the same peer corrupts the
-    output on device.  Each (destination, expert) run is one contiguous source
-    slice written straight into the destination's [expert][source] GEMM layout
-    -- no staging buffer and no receive-side copy, because a receive-side copy
-    costs more than the extra requests ever did.  A run longer than
-    ``max_put_elements`` is split into several bounded UDMA requests.
-    Payload is issued in publish groups of
-    ``publish_group`` experts: the group's runs are put/copied, ONE quiet
-    drains them, and only then are that group's readiness slots set.  A
-    consumer's first tile therefore waits for one group instead of the whole
-    destination, which is what keeps the overlap alive as experts_per_rank
-    grows; ``publish_group`` comes from ``publish_plan`` on the host, so a
-    destination is always shipped in about ``num_groups`` rounds no matter how
-    many experts it holds.  Waiting does not clear the slots, so multiple AICs
-    can wait on the same slot.  GEMM tiles wait only on their own expert's
-    row.  The GEMM tile space itself is split only over the programs that do
-    NOT own a destination
-    (stride ``num_programs - world_size``); the dispatch-owning programs take
-    no tiles, so the two phases overlap instead of adding up.  The caller
-    must finish the previous round on all ranks before resetting or reusing any
-    signal/input storage.
+    Each program walks every ``num_programs``-th tile, so together the programs
+    cover the tile space exactly once.  A tile waits only on its expert's
+    publish group; the wait does not clear the slot, so several programs can
+    wait on the same slot.
     """
     program = tl.program_id(0)
-    num_programs = tl.num_programs(0)
-    subblock = sub_vec_id()
-
-    # Vector core 1 is the sender. Program p owns destination rank p, so exactly
-    # one program issues remote writes to each peer; a second issuer for the same
-    # peer corrupts the destination buffer on device.
-    # TODO: Try to make full usage of the other vector
-    if subblock == 1:
-        copy_chunk: tl.constexpr = dispatch_block_m * dispatch_block_k
-        destination_rank = program
-        if destination_rank < world_size:
-            # Ship one publish group at a time: write the group's rows, drain them, and
-            # only then announce readiness so the receiver can start on that group.
-            for group in range(num_groups):
-                first = tl.where(group == 0, 0, first_group + (group - 1) * publish_group)
-                end = tl.where(group == 0, first_group, first + publish_group)
-                end = tl.minimum(end, experts_per_rank)
-                for offset in range(publish_group):
-                    local_expert = first + offset
-                    if local_expert < end:
-                        table = destination_rank * experts_per_rank + local_expert
-                        rows = tl.load(expert_rows + table)
-                        if rows > 0:
-                            total = rows.to(tl.int64) * k
-                            # Remote rows are pushed straight into the destination's grouped buffer over
-                            # UDMA, split into bounded requests. Own rows take the MTE path below, because
-                            # a rank cannot write to itself over UDMA.
-                            source_base = tl.load(source_rows + table) * k
-                            direct_base = tl.load(dst_rows + table) * k
-                            if destination_rank != rank_id:
-                                for begin in range(0, total, max_put_elements):
-                                    count = tl.minimum(total - begin, max_put_elements)
-                                    # TODO: add multi-qp optimization
-                                    libaclshmem_device.putmem_nbi(
-                                        grouped_input + direct_base + begin,
-                                        activations + source_base + begin,
-                                        count * element_bytes,
-                                        destination_rank,
-                                    )
-                            else:
-                                full = (total // copy_chunk) * copy_chunk
-                                for begin in range(0, full, copy_chunk):
-                                    offsets = begin + tl.arange(0, copy_chunk)
-                                    values = tl.load(activations + source_base + offsets)
-                                    tl.store(grouped_input + direct_base + offsets, values)
-                                if full < total:
-                                    offsets = full + tl.arange(0, copy_chunk)
-                                    copy_mask = offsets < total
-                                    values = tl.load(
-                                        activations + source_base + offsets,
-                                        mask=copy_mask, other=0.0,
-                                    )
-                                    tl.store(
-                                        grouped_input + direct_base + offsets,
-                                        values, mask=copy_mask,
-                                    )
-                # Drain this group before announcing it: the UDMA writes must be complete
-                # before the ready signal becomes visible to the receiver.
-                if destination_rank != rank_id:
-                    libaclshmem_device.quiet_lowlevel(
-                        destination_rank.to(tl.int32),
-                        transport=libaclshmem_device.ACLSHMEMTransport.UDMA,
-                    )
-                else:
-                    libaclshmem_device.quiet_lowlevel(
-                        transport=libaclshmem_device.ACLSHMEMTransport.MTE
-                    )
-                # One readiness slot per (group, source rank). Setting it releases the
-                # receiver's tiles that belong to this group.
-                dl.notify(
-                    ready_signals
-                    + ((destination_rank * num_groups + group) * world_size + rank_id)
-                    * signal_stride,
-                    destination_rank,
-                    1, sig_op="set", comm_scope="intra_node",
-                )
-
-    # The programs that own a destination already spent their time on dispatch, so
-    # they take no GEMM tiles; the remaining programs split the tile space between
-    # them.
-    gemm_programs = num_programs - world_size
-    gemm_program = program - world_size
-    first_task = tl.where(program >= world_size, gemm_program, total_tiles)
-
-    # Persistent GEMM loop: each program walks every gemm_programs-th tile, so
-    # together they cover the tile space exactly once.
-    for tile_idx in range(first_task, total_tiles, gemm_programs):
+    gemm_programs = tl.num_programs(0)
+    for tile_idx in range(program, total_tiles, gemm_programs):
         tile_m = tile_idx // num_n_tiles
         # Host-precomputed tables describe this tile: owning expert, expert-local row
         # range, and the swizzled (row, column) tile coordinates.
@@ -473,7 +510,7 @@ def _alltoallv_gmm_single_kernel(
         tile_n = tl.load(tile_col_of_tile + tile_idx)
         local_task = tile_idx - expert_tile_start * num_n_tiles
         range_start = expert_tile_start * num_n_tiles
-        first_delta = (gemm_program - range_start) % gemm_programs
+        first_delta = (program - range_start) % gemm_programs
         first_delta = (first_delta + gemm_programs) % gemm_programs
         # Wait once per (program, expert) on that expert's readiness row; later tiles
         # of the same expert reuse the data that is already visible.
@@ -524,6 +561,128 @@ def _alltoallv_gmm_single_kernel(
             output + row_base[:, None] * n + columns[None, :],
             accumulator.to(output.dtype.element_ty),
             mask=m_valid[:, None] & n_valid[None, :],
+        )
+
+
+@triton.jit(do_not_specialize=["total_tiles"])
+def _alltoallv_gmm_single_kernel(
+    activations,
+    grouped_input,
+    weights,
+    output,
+    source_rows,
+    dst_rows,
+    expert_rows,
+    expert_of_tile,
+    tile_start_of_tile,
+    row_start_of_tile,
+    row_end_of_tile,
+    tile_row_of_tile,
+    tile_col_of_tile,
+    ready_signals,
+    total_tiles,
+    rank_id: tl.constexpr,
+    world_size: tl.constexpr,
+    experts_per_rank: tl.constexpr,
+    publish_group: tl.constexpr,
+    first_group: tl.constexpr,
+    num_groups: tl.constexpr,
+    k: tl.constexpr,
+    n: tl.constexpr,
+    signal_stride: tl.constexpr,
+    element_bytes: tl.constexpr,
+    dispatch_block_m: tl.constexpr,
+    dispatch_block_k: tl.constexpr,
+    block_m: tl.constexpr,
+    block_n: tl.constexpr,
+    block_k: tl.constexpr,
+    num_n_tiles: tl.constexpr,
+    max_put_elements: tl.constexpr,
+):
+    """Vector dispatch and Cube grouped GEMM in separate, concurrent scopes.
+
+    The protocol: payload is issued in publish groups, there is one readiness
+    slot per (group, source rank), and every GEMM tile waits only on its own
+    expert's group.  The work is structured like the one-shot kernel of
+    ``gmm-alltoallv-udma-analysis-refer.py``:
+
+    * Vector scope, AIV1 of program ``p`` (``p < world_size - 1``): the single
+      UDMA issuer for the p-th remote rank (``_alltoallv_send_peer``).
+    * Vector scope, AIV0: the vector copy of this rank's own rows, one publish
+      group per program (``_alltoallv_copy_local``).
+    * Cube scope, every program: the persistent grouped GEMM
+      (``_alltoallv_gemm_cube``), split over ALL ``num_programs`` cores.
+
+    Because the dispatch does not precede the GEMM in program order, the cores
+    that own a destination take GEMM tiles too.  The caller must finish the
+    previous round on all ranks before resetting or reusing any signal/input
+    storage.
+    """
+    copy_chunk: tl.constexpr = dispatch_block_m * dispatch_block_k
+    with al.scope(core_mode="vector"):
+        lane = al.sub_vec_id()
+        if lane == 0:
+            _alltoallv_copy_local(
+                activations,
+                grouped_input,
+                source_rows,
+                dst_rows,
+                expert_rows,
+                ready_signals,
+                rank_id,
+                world_size,
+                experts_per_rank,
+                publish_group,
+                first_group,
+                num_groups,
+                k,
+                signal_stride,
+                copy_chunk,
+            )
+        elif tl.program_id(0) < world_size - 1:
+            _alltoallv_send_peer(
+                activations,
+                grouped_input,
+                source_rows,
+                dst_rows,
+                expert_rows,
+                ready_signals,
+                rank_id,
+                world_size,
+                experts_per_rank,
+                publish_group,
+                first_group,
+                num_groups,
+                k,
+                signal_stride,
+                element_bytes,
+                max_put_elements,
+            )
+    with al.scope(core_mode="cube"):
+        _alltoallv_gemm_cube(
+            grouped_input,
+            weights,
+            output,
+            expert_of_tile,
+            tile_start_of_tile,
+            row_start_of_tile,
+            row_end_of_tile,
+            tile_row_of_tile,
+            tile_col_of_tile,
+            ready_signals,
+            total_tiles,
+            rank_id,
+            first_group,
+            publish_group,
+            num_groups,
+            world_size,
+            k,
+            n,
+            signal_stride,
+            block_m,
+            block_n,
+            block_k,
+            num_n_tiles,
         )
 
 
@@ -891,7 +1050,7 @@ def _build_dispatch_routes(host_token_counts, rank, world_size, experts_per_rank
     return DispatchRoutes(
         tag(source_rows, torch.int64),
         tag(dst_rows, torch.int64),
-        tag(expert_rows, torch.int32),
+        tag(expert_rows, torch.int64),
         publish_group,
         first_group,
         num_groups,
@@ -940,12 +1099,12 @@ def launch_alltoallv_gmm_udma(
     n = output.shape[-1]
     num_n_tiles = triton.cdiv(n, gmm_block_n)
     total_tiles = metadata.total_m_tiles * num_n_tiles
-    # At least one program must be left for GEMM after the dispatch-owning
-    # programs are taken out of the split.
+    # Every remote rank needs its own issuer program, so the grid must cover
+    # at least world_size - 1 programs.
     if ncore <= world_size:
         raise ValueError(
-            f"ncore={ncore} must exceed world_size={world_size}: the "
-            "dispatch-owning programs are left out of the GEMM tile split"
+            f"ncore={ncore} must exceed world_size={world_size}: the kernel "
+            "runs one issuer program per remote rank"
         )
     total_experts = world_size * routes.experts_per_rank
     # The readiness buffer must hold one slot per (group, source rank); a shorter
@@ -970,7 +1129,7 @@ def launch_alltoallv_gmm_udma(
                 f"{world_size * routes.experts_per_rank}"
             )
 
-    _alltoallv_gmm_single_kernel[(ncore,)](
+    _alltoallv_gmm_single_kernel[(ncore, 1, 1)](
         activations,
         grouped_input,
         weights,
@@ -1003,6 +1162,7 @@ def launch_alltoallv_gmm_udma(
         num_n_tiles=num_n_tiles,
         total_tiles=total_tiles,
         max_put_elements=UDMA_MAX_BYTES // activations.element_size(),
+        **KERNEL_OPTIONS,
     )
 
 
