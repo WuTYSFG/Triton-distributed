@@ -745,11 +745,20 @@ def _gmm_alltoallv_oneshot_kernel(
                     accumulator = tl.dot(lhs, rhs, accumulator)
                 # Stage only the remote-source rows in the workspace, and write the
                 # rows this rank owns straight into the output.
-                tl.store(
-                    workspace + row_base[:, None] * n + columns[None, :],
-                    accumulator.to(workspace.dtype.element_ty),
-                    mask=m_valid[:, None] & n_valid[None, :] & remote_rows[:, None],
-                )
+                if (
+                    group_end - group_start > (local_tile_m + 1) * block_m
+                    and (n_tile + 1) * block_n <= n
+                ):
+                    tl.store(
+                        workspace + row_base[:, None] * n + columns[None, :],
+                        accumulator.to(workspace.dtype.element_ty),
+                    )
+                else:
+                    tl.store(
+                        workspace + row_base[:, None] * n + columns[None, :],
+                        accumulator.to(workspace.dtype.element_ty),
+                        mask=m_valid[:, None] & n_valid[None, :] & remote_rows[:, None],
+                    )
                 if has_local:
                     tl.store(
                         output + local_out_row[:, None] * n + columns[None, :],
