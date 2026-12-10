@@ -384,7 +384,7 @@ def run_test_distributed():
         * 8
         * 8
     )
-    pool_bytes = ash_pool_bytes(peer_bytes + signal_bytes)
+    pool_bytes = _ash_pool_bytes(peer_bytes + signal_bytes)
     _init_shmem(pe, world_size, pool_bytes)
 
     try:
