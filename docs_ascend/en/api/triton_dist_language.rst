@@ -18,7 +18,7 @@ Distributed Operations
 
    Wait on barrier pointers until the specified condition is met.
 
-   :param barrierPtrs: Scalar pointer or block pointer to barrier locations in memory
+   :param barrierPtrs: Scalar pointer to barrier locations in memory
    :param numBarriers: Number of barriers to wait on
    :param scope: Memory scope. Ascend currently only supports scope ``"sys"``; other parameter values are auto-promoted to ``"sys"``.
    :param semantic: Memory semantic/ordering: ``"acquire"``, ``"release"``, ``"acq_rel"``, or ``"relaxed"``

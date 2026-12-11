@@ -1,4 +1,4 @@
-# Triton-distributed-ascend
+# Triton Distributed Ascend
 
 <p align="center">
 <a href="README.md"><b>English</b></a> | <a href="README_zh.md"><b>中文</b></a>
@@ -6,7 +6,7 @@
 
 ## 🎯 项目介绍
 
-Triton-distributed-ascend 是一个由 Triton 语言扩展而来、面向昇腾 AI 处理器优化的分布式计算框架。该项目提供了在昇腾NPU上进行高效分布式计算的能力，支持多种通信原语和计算-通信重叠优化，旨在提升大规模分布式训练和推理的性能。
+Triton Distributed Ascend 是一个由 Triton 语言扩展而来、面向昇腾 AI 处理器优化的分布式计算框架。该项目提供了在昇腾NPU上进行高效分布式计算的能力，支持多种通信原语和计算-通信重叠优化，旨在提升大规模分布式训练和推理的性能。
 
 该项目利用 MLIR（Multi-Level Intermediate Representation）的多级抽象能力，为昇腾硬件提供完备的表达能力。通过编译优化，将 Triton 语言编写的分布式算子高效映射到昇腾AI处理器，同时提供细粒度的性能控制接口，支持对片上内存、流水同步等进行精准控制。
 
@@ -21,7 +21,7 @@ Triton-distributed-ascend 是一个由 Triton 语言扩展而来、面向昇腾 
 
 ## 🔍 仓库结构
 
-Triton-distributed-ascend 仓库关键目录如下所示：
+Triton Distributed Ascend 仓库关键目录如下所示：
 
 ```
 ├── 3rdparty              // 第三方依赖
@@ -152,7 +152,7 @@ git submodule update --init --depth=1
 
 cd ../../
 
-# triton-distributed-ascend构建命令
+# Triton Distributed Ascend 构建命令
 TRITON_USE_ASCEND=ON TRITON_BUILD_WITH_CLANG_LLD=ON TRITON_BUILD_PROTON=OFF TRITON_BUILD_LITTLE_KERNEL=OFF pip install ./python --no-build-isolation
 # 如果使用自行构建的 LLVM，请在上面的命令前加：LLVM_SYSPATH=${LLVM_INSTALL_PREFIX}
 ```
@@ -228,7 +228,7 @@ torchrun --nproc-per-node=2 tutorials/ascend/allgather-gemm.py
 
 ## 📄 许可证书
 
-[Apache License v2.0](LICENSE)
+MIT License
 
 ## 📞 联系方式
 
