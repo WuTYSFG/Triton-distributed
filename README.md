@@ -1,4 +1,4 @@
-# Triton-distributed-ascend
+# Triton Distributed Ascend
 
 <p align="center">
 <a href="README.md"><b>English</b></a> | <a href="README_zh.md"><b>中文</b></a>
@@ -6,7 +6,7 @@
 
 ## 🎯 Introduction
 
-Triton-distributed-ascend is a distributed computing framework extended from the Triton language and optimized specifically for Ascend AI processors. It enables efficient distributed computing on Ascend NPUs, supports a variety of communication primitives and computation-communication overlap optimizations, and aims to improve the performance of large-scale distributed training and inference.
+Triton Distributed Ascend is a distributed computing framework extended from the Triton language and optimized specifically for Ascend AI processors. It enables efficient distributed computing on Ascend NPUs, supports a variety of communication primitives and computation-communication overlap optimizations, and aims to improve the performance of large-scale distributed training and inference.
 
 The project leverages the multi-level abstraction capabilities of MLIR (Multi-Level Intermediate Representation) to provide comprehensive expressiveness for Ascend hardware. Through compiler optimizations, distributed operators written in Triton are efficiently mapped to Ascend AI processors. Fine-grained performance control interfaces are also provided for precise control over on-chip memory, pipeline synchronization, and more.
 
@@ -21,7 +21,7 @@ The project leverages the multi-level abstraction capabilities of MLIR (Multi-Le
 
 ## 🔍 Repository Structure
 
-The key directories in the Triton-distributed-ascend repository are shown below:
+The key directories in the Triton Distributed Ascend repository are shown below:
 
 ```
 ├── 3rdparty              // Third-party dependencies
@@ -153,7 +153,7 @@ git submodule update --init --depth=1
 
 cd ../../
 
-# Build Triton-distributed-ascend
+# Build Triton Distributed Ascend
 TRITON_USE_ASCEND=ON TRITON_BUILD_WITH_CLANG_LLD=ON TRITON_BUILD_PROTON=OFF TRITON_BUILD_LITTLE_KERNEL=OFF pip install ./python --no-build-isolation
 # If using a custom-built LLVM, prepend the command above with: LLVM_SYSPATH=${LLVM_INSTALL_PREFIX}
 ```
@@ -231,7 +231,7 @@ Community contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for 
 
 ## 📄 License
 
-[Apache License v2.0](LICENSE)
+MIT License
 
 ## 📞 Contact
 

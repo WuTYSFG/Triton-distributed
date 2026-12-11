@@ -18,7 +18,7 @@ triton_dist.language 接口
 
    等待屏障指针直到满足指定条件。
 
-   :param barrierPtrs: 指向内存中屏障位置的标量指针或块指针
+   :param barrierPtrs: 指向内存中屏障位置的标量指针
    :param numBarriers: 需要等待的屏障数量
    :param scope: 内存作用域。当前 Ascend 仅支持作用域 ``"sys"``，scope 参数的其他取值会被自动提升为 ``"sys"``
    :param semantic: 内存语义/顺序：``"acquire"``、``"release"``、``"acq_rel"`` 或 ``"relaxed"``
