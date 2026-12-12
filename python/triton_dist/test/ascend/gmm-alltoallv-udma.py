@@ -231,7 +231,7 @@ def main() -> int:
             f"[CONFIG] GMM_ALLTOALLV_CASES mode=udma dtype={dtype} cases={len(cases)} "
             f"route={route_mode} reference=indexed "
             f"heap_case=m{heap_case[0]}_k{heap_case[1]}_n{heap_case[2]} "
-            f"timing={'event_timing' if perf_enabled() else 'off'} "
+            f"impl={'merge store'} timing={'event_timing' if perf_enabled() else 'off'} "
             f"reference={'after_init' if perf_enabled() else 'off'}",
             flush=True,
         )
@@ -296,6 +296,7 @@ def main() -> int:
                         metadata=metadata,
                         tail_guard=tail_guard,
                         launchers=launchers,
+                        merged_store=True,
                     )
                     return output
 
