@@ -189,35 +189,7 @@ def _pick_block_m(m: int, experts_per_rank: int) -> int:
 def _effective_tiles(
     m: int, k: int, n: int, experts_per_rank: int = 1,
 ) -> tuple[int, int, int]:
-    """Return grouped-GEMM tiles, widening parallelism for small shapes."""
-    m_override = os.environ.get("TRITON_GMM_BLOCK_M")
-    gmm_block_m = int(m_override) if m_override is not None else _pick_block_m(m, experts_per_rank)
-    gmm_block_m = min(gmm_block_m, m)
-    n_override = os.environ.get("TRITON_GMM_BLOCK_N")
-    gmm_block_n = min(int(n_override), n) if n_override is not None else min(256, n)
-    gmm_block_k = min(int(os.environ.get("TRITON_GMM_BLOCK_K", "256")), k)
-    # The kernel keeps three 2D store masks alive in the unified buffer (the
-    # workspace mask, its remote-row combination and the output mask) plus the
-    # int64 store addresses; 128x128 still overflows UB, so the default tile
-    # area is capped at 64x128.  An explicit TRITON_GMM_BLOCK_M/N override
-    # deliberately bypasses the cap.
-    if m_override is None and n_override is None:
-        if gmm_block_m * gmm_block_n > 64 * 128:
-            gmm_block_n = min(gmm_block_n, 128)
-        if gmm_block_m * gmm_block_n > 64 * 128:
-            gmm_block_m = min(gmm_block_m, 64)
-    aicore = _aicore_num()
-    tiles = triton.cdiv(m, gmm_block_m) * triton.cdiv(n, gmm_block_n)
-    if aicore > 0 and tiles < 2 * aicore:
-        for candidate_m, candidate_n in (
-            (gmm_block_m // 2, gmm_block_n),
-            (gmm_block_m, gmm_block_n // 2),
-        ):
-            if candidate_m < 32 or candidate_n < 64 or candidate_m * candidate_n > 64 * 128:
-                continue
-            if triton.cdiv(m, candidate_m) * triton.cdiv(n, candidate_n) > tiles:
-                gmm_block_m, gmm_block_n = candidate_m, candidate_n
-                break
+    gmm_block_m, gmm_block_n, gmm_block_k = 256, 256, 128
     return gmm_block_m, gmm_block_n, gmm_block_k
 
 
@@ -569,6 +541,7 @@ def _gmm_alltoallv_oneshot_kernel(
     max_put_bytes: tl.constexpr,
     put_chunk_bytes: tl.constexpr,
     puts_per_drain: tl.constexpr,
+    merged_store: tl.constexpr,
 ):
     """Overlap the result scatter with the grouped GEMM.
 
@@ -743,28 +716,48 @@ def _gmm_alltoallv_oneshot_kernel(
                         other=0.0,
                     )
                     accumulator = tl.dot(lhs, rhs, accumulator)
-                # Stage only the remote-source rows in the workspace, and write the
-                # rows this rank owns straight into the output.
-                if (
-                    group_end - group_start > (local_tile_m + 1) * block_m
-                    and (n_tile + 1) * block_n <= n
-                ):
+                if merged_store:
+                    # One contiguous store for every row -- the issuer only ships the
+                    # remote segments, so staging a local row costs one harmless write
+                    # -- plus a range-masked store for the rows this rank owns.  No
+                    # data-dependent branch around a store, and only the local
+                    # 1/world_size of the rows takes a row mask.  This is what lets the
+                    # epilogue keep a 256x256 tile without overflowing UB.
                     tl.store(
                         workspace + row_base[:, None] * n + columns[None, :],
                         accumulator.to(workspace.dtype.element_ty),
+                        mask=m_valid[:, None] & n_valid[None, :],
                     )
-                else:
-                    tl.store(
-                        workspace + row_base[:, None] * n + columns[None, :],
-                        accumulator.to(workspace.dtype.element_ty),
-                        mask=m_valid[:, None] & n_valid[None, :] & remote_rows[:, None],
-                    )
-                if has_local:
                     tl.store(
                         output + local_out_row[:, None] * n + columns[None, :],
                         accumulator.to(output.dtype.element_ty),
-                        mask=local_rows[:, None] & n_valid[None, :],
+                        mask=m_valid[:, None] & n_valid[None, :] & local_rows[:, None],
                     )
+                else:
+                    # Stage only the remote-source rows in the workspace, and write the
+                    # rows this rank owns straight into the output.
+                    if (
+                        group_end - group_start > (local_tile_m + 1) * block_m
+                        and (n_tile + 1) * block_n <= n
+                    ):
+                        tl.store(
+                            workspace + row_base[:, None] * n + columns[None, :],
+                            accumulator.to(workspace.dtype.element_ty),
+                        )
+                    else:
+                        tl.store(
+                            workspace + row_base[:, None] * n + columns[None, :],
+                            accumulator.to(workspace.dtype.element_ty),
+                            mask=m_valid[:, None]
+                            & n_valid[None, :]
+                            & remote_rows[:, None],
+                        )
+                    if has_local:
+                        tl.store(
+                            output + local_out_row[:, None] * n + columns[None, :],
+                            accumulator.to(output.dtype.element_ty),
+                            mask=local_rows[:, None] & n_valid[None, :],
+                        )
             # Drain this tile's stores before publishing readiness, so a consumer never
             # reads a partially written tile.
             libaclshmem_device.quiet_lowlevel(
@@ -1128,6 +1121,7 @@ def launch_gmm_alltoallv_udma(
     metadata: OneshotMetadata,
     tail_guard: OutputTailGuard,
     launchers: RoundLaunchers,
+    merged_store: bool = False,
 ) -> None:
     """Compute every local expert and scatter its results in one launch.
 
@@ -1152,12 +1146,28 @@ def launch_gmm_alltoallv_udma(
     # Every launch gets a fresh, strictly increasing sequence number, used as the
     # value written into the readiness slots.
     ready_signals, round_index = _ready_signals(metadata.ready_slots)
+
+    if merged_store:
+        options = dict(limit_auto_multi_buffer_of_local_buffer="no-l0c")
+    else:
+        options = {}
+
     launchers.oneshot.launch(
         (_aicore_num(), 1, 1),
         (
-            rank, world_size, metadata.experts_per_rank, receive_buffer.shape[1], output.shape[1],
-            gmm_block_m, gmm_block_n, gmm_block_k, output.element_size(), MAX_PUT_BYTES, PUT_CHUNK_BYTES,
+            rank,
+            world_size,
+            metadata.experts_per_rank,
+            receive_buffer.shape[1],
+            output.shape[1],
+            gmm_block_m,
+            gmm_block_n,
+            gmm_block_k,
+            output.element_size(),
+            MAX_PUT_BYTES,
+            PUT_CHUNK_BYTES,
             PUTS_PER_DRAIN,
+            merged_store,
         ),
         (
             receive_buffer, weights, output, workspace, ready_signals,
@@ -1168,6 +1178,7 @@ def launch_gmm_alltoallv_udma(
             metadata.local_dst_offsets, metadata.local_counts, metadata.total_m_tiles,
             round_index,
         ),
+        options=options,
     )
 
 
@@ -1385,10 +1396,13 @@ def run() -> None:
                 f"aicore_num={_aicore_num()} vector_cores={_aivector_core_num()}",
                 flush=True,
             )
+        # TODO: multi-qp and multi-link optimization
         init_aclshmem(rank, world_size, local_mem_size, ash.OpEngineType.UDMA)
         # Slots first, output second: the symmetric allocator is first-fit, so the
         # persistent buffer must be carved out before the big output block.
         reserve_ready_signals(m, gmm_block_m, world_size, experts_per_rank)
+
+        # TODO: optimize memory comsumption by multi-buffer
         output = ash.aclshmem_create_tensor(
             [world_size * m, n], dtype=dtype, device_id=local_rank
         )
