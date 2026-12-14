@@ -189,8 +189,16 @@ def _pick_block_m(m: int, experts_per_rank: int) -> int:
 def _effective_tiles(
     m: int, k: int, n: int, experts_per_rank: int = 1,
 ) -> tuple[int, int, int]:
-    gmm_block_m, gmm_block_n, gmm_block_k = 256, 256, 128
-    return gmm_block_m, gmm_block_n, gmm_block_k
+    """Return grouped-GEMM tiles for the current shape."""
+    # Validated on the E_local=160 / K=1536 / N=480 sweep (61 cases,
+    # M=2040..32775): 32x256x448 beats the default. large number of experts -> the
+    # narrowest m-tile (least padding); large K -> the largest k-tile that
+    # still fits L1 double-buffered: (32+256)*448*2*2 = 504 KiB < 512 KiB.
+    if experts_per_rank >= 128 and k >= 1024:
+        return min(32, m), min(256, n), min(448, k)
+
+    # Every other case keeps the fixed 256x256x128 tile.
+    return min(256, m), min(256, n), min(128, k)
 
 
 # Size the symmetric heap: the output buffer, the persistent readiness slots,
