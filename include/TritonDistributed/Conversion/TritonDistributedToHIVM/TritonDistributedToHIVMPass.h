@@ -22,8 +22,8 @@
 #ifndef TRITON_DISTRIBUTED_CONVERSION_TRITONDISTRIBUTEDTOHIVM_H
 #define TRITON_DISTRIBUTED_CONVERSION_TRITONDISTRIBUTEDTOHIVM_H
 
-#include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "mlir/IR/PatternMatch.h"
+#include "llvm/ADT/StringRef.h"
 #include <memory>
 
 namespace mlir {
@@ -40,7 +40,6 @@ inline constexpr llvm::StringLiteral subBlockBindingExceptions[] = {
     "aclshmem_barrier",     "aclshmemx_barrier_vec",
     "aclshmem_sync",        "aclshmem_sync_all",
     "aclshmemx_sync_vec",   "aclshmemx_sync_vec_all"};
-static const llvm::DenseMap<llvm::StringRef, hivm::PIPE> pipeMap;
 static const int distributedDialectPrefixLen = 12;
 void populateDistributedOpToHIVMPatterns(RewritePatternSet &patterns,
                                          PatternBenefit benefit);
