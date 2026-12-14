@@ -23,6 +23,7 @@
 #include "TritonDistributed/Dialect/Distributed/IR/Dialect.h"
 #include "ascend/include/Utils/Utils.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -36,7 +37,6 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -58,8 +58,9 @@ class DistributedOpToHIVM : public OpRewritePattern<DistOp> {
 public:
   using OpAdaptor = typename DistOp::Adaptor;
 
-  DistributedOpToHIVM(MLIRContext *context, StringRef customPrefix = "",
-                      PatternBenefit benefit = PatternBenefit(1))
+  explicit DistributedOpToHIVM(MLIRContext *context,
+                               StringRef customPrefix = "",
+                               PatternBenefit benefit = PatternBenefit(1))
       : OpRewritePattern<DistOp>(context, benefit), customPrefix(customPrefix) {
   }
 
@@ -318,12 +319,7 @@ public:
       // bound to a sub-block.
       customOp->setAttr("already_sub_block_bound", rewriter.getUnitAttr());
     }
-    auto pipePair = ASCEND::pipeMap.find(customName);
-    if (pipePair != ASCEND::pipeMap.end()) {
-      customOp.setPipe(pipePair->getSecond());
-    } else {
-      customOp.setPipe(hivm::PIPE::PIPE_S);
-    }
+    customOp.setPipe(hivm::PIPE::PIPE_S);
     customOp.setVFMode(hivm::VFMode::SIMD);
     customOp->setAttr("symbol", rewriter.getStringAttr(symbolName));
     if (llvm::isa<distributed::ConsumeTokenOp>(op) &&
