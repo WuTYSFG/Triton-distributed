@@ -13,6 +13,8 @@ from .program import (
     CCU_COND_NE,
     CCU_DTYPE_BF16,
     CCU_DTYPE_FP32,
+    CCU_NOTIFY_P2P_READY,
+    CCU_NOTIFY_REDUCE_READY,
     CCU_REDUCE_SUM,
     CcuProgramBuilder,
     register_ccu_program,
@@ -217,7 +219,7 @@ class CcuContext:
             ev = b.event()
 
             with b.if_block(pre_sync, 1, CCU_COND_EQ, "p2p_pre"):
-                b.barrier_all(chs, slot=6)
+                b.barrier_all(chs, slot=CCU_NOTIFY_P2P_READY)
 
             la = [b.local_addr(src_tok) for _ in range(n_peers)]
             ra = [b.remote_addr() for _ in range(n_peers)]
@@ -236,7 +238,7 @@ class CcuContext:
                 with b.if_block(nbytes, 0, CCU_COND_NE, f"p2p_ew_{pi}"):
                     b.wait_event(ev, 1 << pi)
 
-            b.barrier_all(chs, slot=7)
+            b.barrier_all(chs)
 
         return self.register_program("p2p_multi", _build)
 
@@ -261,7 +263,7 @@ class CcuContext:
             src_tok = args[2]
             ev = b.event()
 
-            b.barrier_all(chs, slot=6)
+            b.barrier_all(chs, slot=CCU_NOTIFY_P2P_READY)
 
             blk = b.block_vars(3 * w)
             b.load_gm(desc_ptr, blk[0], 3 * w)
@@ -286,7 +288,7 @@ class CcuContext:
                 with b.if_block(nbytes, 0, CCU_COND_NE, f"gma2a_ew_{pi}"):
                     b.wait_event(ev, 1 << pi)
 
-            b.barrier_all(chs, slot=7)
+            b.barrier_all(chs)
 
         return self.register_program("gm_desc_a2av", _build)
 
@@ -303,7 +305,7 @@ class CcuContext:
             ev = b.event()
 
             # Pre-barrier guarantees every rank has initialized its destination accumulation buffer
-            b.barrier_all(chs, slot=4)
+            b.barrier_all(chs, slot=CCU_NOTIFY_REDUCE_READY)
 
             la = [b.local_addr(src_tok) for _ in range(n_peers)]
             ra = [b.remote_addr() for _ in range(n_peers)]
@@ -313,6 +315,6 @@ class CcuContext:
                 b.write_reduce(chs[pi], ra[pi], la[pi], nbytes, dtype_code, CCU_REDUCE_SUM, ev, pi)
 
             b.wait_event(ev, all_mask)
-            b.barrier_all(chs, slot=7)
+            b.barrier_all(chs)
 
         return self.register_program(f"write_reduce_{tag}", _build)

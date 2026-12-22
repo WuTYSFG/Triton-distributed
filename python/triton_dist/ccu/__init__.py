@@ -14,11 +14,12 @@ from .collectives import (
 )
 from .context import CcuContext, CcuWork
 from .mailbox import (
+    READY_STRIDE,
     CcuPipelinedMailbox,
     ccu_publish_ready_value,
     ccu_publish_slice_desc,
-    ccu_wait_slot_ready,
     ccu_wakeup_stage,
+    plan_chunk_rows,
 )
 from .program import (
     CCU_COND_EQ,
@@ -47,6 +48,7 @@ __all__ = [
     "CCU_REDUCE_MIN",
     "CCU_REDUCE_PROD",
     "CCU_REDUCE_SUM",
+    "READY_STRIDE",
     "TORCH_TO_CCU_DTYPE",
     "CcuContext",
     "CcuPipelinedMailbox",
@@ -59,7 +61,7 @@ __all__ = [
     "ccu_publish_ready_value",
     "ccu_publish_slice_desc",
     "ccu_reduce_scatter_tensor",
-    "ccu_wait_slot_ready",
     "ccu_wakeup_stage",
+    "plan_chunk_rows",
     "register_ccu_program",
 ]

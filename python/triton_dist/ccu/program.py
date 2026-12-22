@@ -32,6 +32,12 @@ CCU_REDUCE_MIN = 3
 CCU_COND_EQ = 0
 CCU_COND_NE = 1
 
+# CANN 9.2 can expose only four channel notifications (indices 0..3)
+# even when the thread requests eight. These are separate from DMA event bits.
+CCU_NOTIFY_REDUCE_READY = 1
+CCU_NOTIFY_P2P_READY = 2
+CCU_NOTIFY_DONE = 3
+
 TORCH_TO_CCU_DTYPE = {
     torch.int8: CCU_DTYPE_INT8,
     torch.uint8: CCU_DTYPE_UINT8,
@@ -155,13 +161,13 @@ class CcuProgramBuilder:
         if bitmask != 0:
             self._ext.event_wait(event, int(bitmask))
 
-    def notify_record(self, channel: int, slot: int = 7, val: int = 1) -> None:
+    def notify_record(self, channel: int, slot: int = CCU_NOTIFY_DONE, val: int = 1) -> None:
         self._ext.notify_record(channel, int(slot), int(val))
 
-    def notify_wait(self, channel: int, slot: int = 7, val: int = 1) -> None:
+    def notify_wait(self, channel: int, slot: int = CCU_NOTIFY_DONE, val: int = 1) -> None:
         self._ext.notify_wait(channel, int(slot), int(val))
 
-    def barrier_all(self, channels: tuple[int, ...] | list[int], slot: int = 7) -> None:
+    def barrier_all(self, channels: tuple[int, ...] | list[int], slot: int = CCU_NOTIFY_DONE) -> None:
         for ch in channels:
             self._ext.notify_record(ch, int(slot), 1)
         for ch in channels:

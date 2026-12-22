@@ -299,6 +299,34 @@ def prof_report(golden_fn, kernel_fn, context="", print_rank=0):
     )
 
 
+def prof_report_max_rank(golden_fn, kernel_fn, context, *, engine, kernel=""):
+    """Report the slowest rank per iteration using the MoE performance log format."""
+    if not perf_enabled():
+        return None
+    golden = timing_stats(distributed_max_times(golden_fn.prof.times_ms))
+    candidate = timing_stats(distributed_max_times(kernel_fn.prof.times_ms))
+    if dist.get_rank() != 0:
+        return None
+    speedup = golden["mean"] / candidate["mean"]
+    median_speedup = golden["median"] / candidate["median"]
+    tag = f"kernel={kernel} " if kernel else ""
+    print(
+        f"  [PERF recipe] {tag}metric=npu_event, max-rank mean: "
+        f"golden={golden['mean']:.4f} ms, {engine}={candidate['mean']:.4f} ms, "
+        f"speedup={speedup:.3f}x; median: golden={golden['median']:.4f} ms, "
+        f"triton={candidate['median']:.4f} ms, speedup={median_speedup:.3f}x; "
+        f"range: golden=[{golden['min']:.4f}, {golden['max']:.4f}] ms, "
+        f"triton=[{candidate['min']:.4f}, {candidate['max']:.4f}] ms",
+        flush=True,
+    )
+    print(
+        f"EVENT_TIMING op={kernel_fn.prof.label} {tag}{context} "
+        f"golden_ms={golden['mean']:.4f} candidate_ms={candidate['mean']:.4f} speedup={speedup:.3f}",
+        flush=True,
+    )
+    return speedup, median_speedup
+
+
 def check_all_ranks_close(actual, expected, rtol, atol, context="result"):
     """assert_close on this rank, then print PASS/FAIL rank by rank across the job.
 

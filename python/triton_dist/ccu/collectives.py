@@ -229,7 +229,7 @@ def ccu_reduce_scatter_tensor(
     in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
 
     caller_stream = torch.npu.current_stream()
-    # Copy local shard into output BEFORE recording ready_ev so pre-barrier slot 4
+    # Copy local shard into output BEFORE recording ready_ev so the pre-barrier
     # guarantees output initialization has retired on every rank before remote atomic writes arrive!
     in_view = input.view(w, -1)
     output.view(-1).copy_(in_view[rank])
