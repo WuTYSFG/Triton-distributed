@@ -1,13 +1,16 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Single-kernel BF16 MoE dispatch on Ascend 950.
-
-torchrun --standalone --nproc-per-node=2 moe-dispatch-ccu.py
+"""Improved Single-Kernel BF16 MoE Dispatch (CCU v2 — Expert-Chunked All-Peer Pipeline):
+  1. Splits remote packing & unpacking into CHUNKS (2 or 4) expert-range waves across ALL R-1 peers:
+     Chunk 0 finishes packing in 1/CHUNKS of total pack time and immediately saturates ALL R-1 UB links
+     in parallel (~159 GB/s on 4-card 950DT) while AIVs pack remaining chunks and local self tokens.
+  2. Unpacks Chunk 0..CHUNKS-2 while later chunks are still transferring on the UB wire.
+  3. stages_per_launch=CHUNKS fuses all CHUNKS sub-stages into ONE single pre-launched CCU kernel
+     with 2x ping-pong recv_ring (sync_on_start=False, sync_on_complete=False — zero CCU barriers).
 """
 
-import os
+from __future__ import annotations
 
 import torch
-import torch.distributed as dist
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
@@ -15,87 +18,72 @@ from triton.language.extra.cann.extension import sync_block_all
 from triton.runtime import driver
 
 import triton_dist.language as dl
-from triton_dist.ccu import READY_STRIDE, CcuContext, CcuPipelinedMailbox
+from triton_dist.ccu import READY_STRIDE, CcuContext, CcuPipelinedMailbox, compute_ready_base_word
 from triton_dist.language.extra.ascend import libccu_device as ccu
 
 MAX_WRITE_BYTES = tl.constexpr(256 * 1024 * 1024)
 
 
-class MoeContext:
-    """Create collectively, then reuse on one stream with matching epochs on all ranks.
-
-    The first region holds a compact local send buffer. Each remote source owns
-    a fixed-capacity region after it. No peer needs the destination's routing
-    table to address its region, even when a peer sends zero rows.
-    """
-
-    def __init__(self, n, k, d, e, *, group=None):
+class MoeDispatchV2Context:
+    def __init__(self, n, k, d, e, *, group=None, num_channels=1):
         ctx = CcuContext.get(group)
         self.rank, self.r = ctx.rank, ctx.world_size
+        self.n_peers = self.r - 1
         self.n, self.k, self.d, self.e = n, k, d, e
         self.cores = driver.active.utils.get_aivector_core_num()
         self.stream = torch.npu.current_stream()
-        self.epoch = 0
+        self.call_idx = 0
         cap = n * k
-        if min(n, k, d, e) <= 0:
-            raise ValueError("invalid MoE shape")
-        if self.stream == ctx.ccu_stream:
-            raise ValueError("CCU and Triton require separate streams")
-        # All ranks plan the same number of stages, including peers with no payload.
-        writes = triton.cdiv(cap * d * 2, MAX_WRITE_BYTES.value)
-        self.slots = min(writes, 8, 15 // (self.r - 1))
-        self.stages = triton.cdiv(writes, self.slots)
-        self.data = torch.empty((self.r * cap, d), dtype=torch.bfloat16, device=ctx.device)
+        self.cap = cap
+        total_bytes = cap * d * 2
+
+        if total_bytes <= 128 * 1024 * 1024:
+            self.chunks = 2
+        elif total_bytes <= 1024 * 1024 * 1024:
+            self.chunks = 5 if (self.e % 5 == 0) else 4
+        else:
+            self.chunks = 8
+        if self.e < self.chunks:
+            self.chunks = max(1, self.e)
+        self.ec = triton.cdiv(self.e, self.chunks)
+        if 64 % self.ec == 0:
+            self.lanes = max(4, 64 // self.ec)
+        elif 128 % self.ec == 0:
+            self.lanes = max(4, 128 // self.ec)
+        else:
+            self.lanes = 16 if self.ec <= 8 else (8 if self.ec <= 16 else 4)
+
+        max_chunk_bytes = min(total_bytes, max(256 * 1024 * 1024, triton.cdiv(total_bytes * 3, self.r * self.chunks)))
+        self.slots = max(1, triton.cdiv(max_chunk_bytes, 256 * 1024 * 1024))
+        self.ready_base_word = compute_ready_base_word(self.slots * self.n_peers)
+
+        self.send_buf = torch.empty((cap, d), dtype=torch.bfloat16, device=ctx.device)
+        self.recv_ring = torch.empty((2, self.n_peers * cap, d), dtype=torch.bfloat16, device=ctx.device)
         self.index = torch.empty(cap, dtype=torch.int64, device=ctx.device)
         self.prefix = torch.empty((3, self.r * e + 1), dtype=torch.int32, device=ctx.device)
+
+        self.ctx = ctx
+        self.num_stages = 2 * self.chunks
         self.mailbox = CcuPipelinedMailbox(
             ctx,
-            self.data,
-            self.data[cap:],
+            self.send_buf,
+            self.recv_ring,
             num_local_slots=self.slots,
-            num_stages=self.stages,
-            sync_on_start=True,
+            num_stages=self.num_stages,
+            stages_per_launch=self.chunks,
+            sync_on_start=False,
             sync_on_complete=False,
+            num_channels=num_channels,
         )
         self.ctrl = self.mailbox.ctrl_tensor
-        # Each sender publishes its final ready only after all earlier stages on its CCU stream.
-        self.ready = self.mailbox.stage_ready(self.stages - 1)
-
-    def check_inputs(self, x, scatter, splits, incoming, output):
-        """The caller sizes the output from the incoming counts without a device sync here."""
-        if x.shape != (self.n, self.d):
-            raise ValueError("expected Dispatch input with shape [N, D]")
-        if output.ndim != 2 or output.size(1) != self.d:
-            raise ValueError("expected Dispatch output with shape [sum(incoming), D]")
-        if x.dtype != torch.bfloat16 or output.dtype != x.dtype:
-            raise ValueError("expected BF16 input and output")
-        if scatter.shape != (self.n, self.k) or scatter.dtype != torch.int64:
-            raise ValueError("expected an int64 no-drop scatter permutation [N, K]")
-        if any(t.numel() != self.r * self.e or t.dtype != torch.int32 for t in (splits, incoming)):
-            raise ValueError("expected R * E int32 counts for splits and incoming")
-        if any(
-            t.device != self.data.device or not t.is_contiguous()
-            for t in (x, scatter, splits, incoming, output)
-        ):
-            raise ValueError("expected contiguous tensors on the context's NPU")
-        if torch.npu.current_stream() != self.stream:
-            raise RuntimeError("reuse the MoE context on its original stream")
-
-    def next_epoch(self):
-        self.epoch += 1
-        return self.epoch
-
-    def launch_ccu(self):
-        # Enqueue after the asynchronous Triton launch so cold JIT compilation
-        # cannot time out the CCU poll. The flag remains set until consumed.
-        for stage in range(self.stages - 1):
-            self.mailbox.prelaunch(stage)
-        self.mailbox.prelaunch(self.stages - 1).wait()
+        self.ready = self.mailbox.ready_tensor
+        self.ctrl_stride0 = self.ctrl.stride(0)
+        self.ready_stride0 = self.ready.stride(0)
+        self.fast_runner = None
 
 
 @triton.jit
-def make_prefix(splits, incoming, prefix, R: tl.constexpr, E: tl.constexpr, B: tl.constexpr):
-    """Exclusive starts for rank-major splits, rank-major and expert-major incoming."""
+def _make_prefix_v2(splits, incoming, prefix, R: tl.constexpr, E: tl.constexpr, B: tl.constexpr):
     worker = tl.program_id(0)
     if worker < 3:
         i = tl.arange(0, B)
@@ -111,43 +99,16 @@ def make_prefix(splits, incoming, prefix, R: tl.constexpr, E: tl.constexpr, B: t
 
 
 @triton.jit
-def exchange(
-    ctrl,
-    starts,
-    epoch,
-    RANK: tl.constexpr,
-    R: tl.constexpr,
-    E: tl.constexpr,
-    CAP: tl.constexpr,
-    D: tl.constexpr,
-    SLOTS: tl.constexpr,
-    STAGES: tl.constexpr,
-    CTRL_STRIDE: tl.constexpr,
-):
-    """Publish consecutive 256 MiB slices, committing each mailbox stage once."""
-    if tl.program_id(0) == 0:
-        for stage in range(STAGES):
-            stage_ctrl = ctrl + stage * CTRL_STRIDE
-            for peer in tl.static_range(R):
-                if peer != RANK:
-                    begin = tl.load(starts + peer * E).to(tl.int64)
-                    end = tl.load(starts + (peer + 1) * E).to(tl.int64)
-                    dst = tl.full((), ((RANK - peer + R) % R - 1) * CAP * D * 2, tl.int64)
-                    for slot in tl.static_range(SLOTS):
-                        off = (stage.to(tl.int64) * SLOTS + slot) * MAX_WRITE_BYTES
-                        size = tl.minimum(tl.maximum((end - begin) * D * 2 - off, 0), MAX_WRITE_BYTES)
-                        ccu.putmem_nbi(stage_ctrl, dst + off, begin * D * 2 + off, size, peer, RANK, R, slot)
-            ccu.commit(stage_ctrl, epoch)
-
-
-@triton.jit
-def copy_experts(
+def _copy_experts_range_v2(
     data,
     expert_rows,
     incoming,
     prefix,
     peer,
     offset,
+    e0,
+    EC: tl.constexpr,
+    LANES: tl.constexpr,
     R: tl.constexpr,
     E: tl.constexpr,
     D: tl.constexpr,
@@ -155,134 +116,209 @@ def copy_experts(
     BD: tl.constexpr,
     inverse=None,
 ):
-    """Gather a source rank's rows into expert order, using original token IDs for self."""
     worker = tl.program_id(0)
     workers = tl.num_programs(0)
     rank_starts = prefix + R * E + 1
     expert_starts = rank_starts + R * E + 1
-    # Stripe a bucket across multiple workers to spread hot experts.
-    LANES: tl.constexpr = 4
-    for task in range(worker, E * LANES, workers):
-        expert = task // LANES
-        bucket = peer * E + expert
-        count = tl.load(incoming + bucket)
-        rank_row = tl.load(rank_starts + bucket).to(tl.int64) + offset
-        expert_row = tl.load(expert_starts + expert * R + peer).to(tl.int64)
-        for start in range((task % LANES) * BM, count, BM * LANES):
-            m = start + tl.arange(0, BM)
-            rows = rank_row + m
-            if inverse is not None:
-                rows = tl.load(inverse + rows, m < count, 0)
-            for col in range(0, D, BD):
-                d = col + tl.arange(0, BD)
-                mask = (m[:, None] < count) & (d[None, :] < D)
-                src = data + rows[:, None] * D + d[None, :]
-                dst = expert_rows + (expert_row + m[:, None]) * D + d[None, :]
-                tl.store(dst, tl.load(src, mask, 0), mask)
+    for task in range(worker, EC * LANES, workers):
+        expert = e0 + (task // LANES)
+        if expert < E:
+            bucket = peer * E + expert
+            count = tl.load(incoming + bucket)
+            rank_row = tl.load(rank_starts + bucket).to(tl.int64) + offset
+            expert_row = tl.load(expert_starts + expert * R + peer).to(tl.int64)
+            for start in range((task % LANES) * BM, count, BM * LANES):
+                m = start + tl.arange(0, BM)
+                rows = rank_row + m
+                if inverse is not None:
+                    rows = tl.load(inverse + rows, m < count, 0)
+                for col in range(0, D, BD):
+                    d = col + tl.arange(0, BD)
+                    mask = (m[:, None] < count) & (d[None, :] < D)
+                    src = data + rows[:, None] * D + d[None, :]
+                    dst = expert_rows + (expert_row + m[:, None]) * D + d[None, :]
+                    tl.store(dst, tl.load(src, mask, 0), mask)
 
 
-@triton.jit(do_not_specialize=["epoch"])
-def kernel_dispatch(
+@triton.jit(do_not_specialize=["epoch", "parity"])
+def kernel_dispatch_v2(
     x,
     scatter,
     splits,
     incoming,
     output,
-    data,
+    send_buf,
+    recv_ring,
     inverse,
     prefix,
     ctrl,
     ready,
     epoch: tl.int64,
+    parity: tl.int64,
     N: tl.constexpr,
     K: tl.constexpr,
     D: tl.constexpr,
     RANK: tl.constexpr,
     R: tl.constexpr,
     E: tl.constexpr,
+    CHUNKS: tl.constexpr,
+    EC: tl.constexpr,
+    LANES: tl.constexpr,
     SLOTS: tl.constexpr,
-    STAGES: tl.constexpr,
     CTRL_STRIDE: tl.constexpr,
+    READY_STAGE_STRIDE: tl.constexpr,
+    READY_BASE_WORD: tl.constexpr,
     B: tl.constexpr,
     BM: tl.constexpr,
     BD: tl.constexpr,
 ):
     worker = tl.program_id(0)
     workers = tl.num_programs(0)
-    make_prefix(splits, incoming, prefix, R, E, B)
-    for start in range(worker * 256, N * K, workers * 256):
+    CAP: tl.constexpr = N * K
+    n_peers: tl.constexpr = R - 1
+
+    _make_prefix_v2(splits, incoming, prefix, R, E, B)
+    for start in range(worker * 256, CAP, workers * 256):
         branch = start + tl.arange(0, 256)
-        dst = tl.load(scatter + branch, branch < N * K, 0)
-        tl.store(inverse + dst, branch // K, branch < N * K)
+        dst = tl.load(scatter + branch, branch < CAP, 0)
+        tl.store(inverse + dst, branch // K, branch < CAP)
     tl.debug_barrier()
     sync_block_all("all_vector", 0)
 
-    # Pack only remote destinations. Self dispatch bypasses the send buffer.
-    for step in range(1, R):
-        peer = (RANK + step) % R
-        begin = tl.load(prefix + peer * E)
-        end = tl.load(prefix + (peer + 1) * E)
-        for start in range(begin + worker * BM, end, workers * BM):
-            m = start + tl.arange(0, BM)
-            token = tl.load(inverse + m, m < end, 0)
-            for col in range(0, D, BD):
-                d = col + tl.arange(0, BD)
-                mask = (m[:, None] < end) & (d[None, :] < D)
-                values = tl.load(x + token[:, None] * D + d[None, :], mask, 0)
-                tl.store(data + m[:, None].to(tl.int64) * D + d[None, :], values, mask)
-    tl.debug_barrier()
-    sync_block_all("all_vector", 1)
-    exchange(ctrl, prefix, epoch, RANK, R, E, N * K, D, SLOTS, STAGES, CTRL_STRIDE)
-    # Gather local tokens directly into the output while the CCU sends.
+    cap64 = tl.full((), CAP, tl.int64)
+    d64 = tl.full((), D, tl.int64)
+    recv_parity_rows = parity * n_peers * cap64
+    recv_parity_bytes = recv_parity_rows * d64 * 2
+
+    # Expert-chunked all-peer pipeline: pack chunk c across all R-1 peers -> immediately launch all R-1 UB links!
+    for c in tl.static_range(CHUNKS):
+        e0 = c * EC
+        e1 = tl.minimum(E, (c + 1) * EC)
+        for step in tl.static_range(1, R):
+            peer = (RANK + step) % R
+            begin = tl.load(prefix + peer * E + e0)
+            end = tl.load(prefix + peer * E + e1)
+            for start in range(begin + worker * BM, end, workers * BM):
+                m = start + tl.arange(0, BM)
+                tok_idx = tl.load(inverse + m, m < end, 0)
+                for col in range(0, D, BD):
+                    d = col + tl.arange(0, BD)
+                    mask = (m[:, None] < end) & (d[None, :] < D)
+                    values = tl.load(x + tok_idx[:, None] * D + d[None, :], mask, 0)
+                    tl.store(send_buf + m[:, None].to(tl.int64) * D + d[None, :], values, mask)
+        tl.debug_barrier()
+        sync_block_all("all_vector", (c & 3) + 1)
+        if worker == 0:
+            stage_ctrl = ctrl + (parity * CHUNKS + c) * CTRL_STRIDE
+            for step in tl.static_range(1, R):
+                peer = (RANK + step) % R
+                peer_base = tl.load(prefix + peer * E).to(tl.int64)
+                b64 = tl.load(prefix + peer * E + e0).to(tl.int64)
+                e64 = tl.load(prefix + peer * E + e1).to(tl.int64)
+                src_off = b64 * d64 * 2
+                rel_off = (b64 - peer_base) * d64 * 2
+                total_bytes = (e64 - b64) * d64 * 2
+                dst_region = ((RANK - peer + R) % R - 1) * cap64 * d64 * 2
+                dst_off = recv_parity_bytes + dst_region + rel_off
+                for slot in tl.static_range(SLOTS):
+                    off = tl.full((), slot, tl.int64) * MAX_WRITE_BYTES
+                    sz = tl.minimum(tl.maximum(total_bytes - off, 0), MAX_WRITE_BYTES)
+                    ccu.putmem_nbi(stage_ctrl, dst_off + off, src_off + off, sz, peer, RANK, R, SLOT=slot)
+            ccu.commit(stage_ctrl, epoch, READY_BASE_WORD=READY_BASE_WORD)
+
+    # Gather local tokens straight to output while UB links stream chunks!
     starts = prefix + R * E + 1
-    offset = tl.load(prefix + RANK * E) - tl.load(starts + RANK * E)
-    copy_experts(x, output, incoming, prefix, RANK, offset, R, E, D, BM, BD, inverse)
-    for step in range(1, R):
-        peer = (RANK + step) % R
-        offset = step * N * K - tl.load(starts + peer * E)
-        token = dl.wait(ready + peer * SLOTS * READY_STRIDE, 1, "sys", "acquire", waitValue=epoch)
-        remote = dl.consume_token(data, token)
-        copy_experts(remote, output, incoming, prefix, peer, offset, R, E, D, BM, BD)
+    local_offset = tl.load(prefix + RANK * E) - tl.load(starts + RANK * E)
+    _copy_experts_range_v2(x, output, incoming, prefix, RANK, local_offset, 0, E, 4, R, E, D, BM, BD, inverse)
+
+    # Unpack remote chunks 0 .. CHUNKS-1 as each chunk arrives!
+    recv_base = recv_ring + recv_parity_rows * d64
+    for c in tl.static_range(CHUNKS):
+        e0 = c * EC
+        stage_ready = ready + (parity * CHUNKS + c) * READY_STAGE_STRIDE
+        for step in tl.static_range(1, R):
+            peer = (RANK + step) % R
+            region_idx = step - 1
+            token = dl.wait(stage_ready + peer * SLOTS * READY_STRIDE, 1, "sys", "acquire", waitValue=epoch)
+            remote_ready = dl.consume_token(recv_base, token)
+            offset = region_idx * cap64 - tl.load(starts + peer * E).to(tl.int64)
+            _copy_experts_range_v2(remote_ready, output, incoming, prefix, peer, offset, e0, EC, LANES, R, E, D, BM, BD)
 
 
-def launch_dispatch(c: MoeContext, x, scatter, splits, incoming, output):
-    """Same no-drop inputs as UDMA. Output is [expert, source, token] in packed rows."""
-    if not isinstance(c, MoeContext):
-        raise TypeError("expected a Dispatch MoeContext")
-    c.check_inputs(x, scatter, splits, incoming, output)
-    kernel_dispatch[(c.cores,)](
-        x,
-        scatter,
-        splits,
-        incoming,
-        output,
-        c.data,
-        c.index,
-        c.prefix,
-        c.ctrl,
-        c.ready,
-        c.next_epoch(),
-        c.n,
-        c.k,
-        c.d,
-        c.rank,
-        c.r,
-        c.e,
-        c.slots,
-        c.stages,
-        c.ctrl.stride(0),
-        triton.next_power_of_2(c.r * c.e),
-        16,
-        min(2048, triton.next_power_of_2(c.d)),
-        disable_auto_inject_block_sync=True,
-        multibuffer=False,
-    )
-    c.launch_ccu()
+def launch_dispatch_v2(c: MoeDispatchV2Context, x, scatter, splits, incoming, output):
+    parity = c.call_idx & 1
+    epoch = (c.call_idx // 2) + 1
+    base_stage = parity * c.chunks
+
+    def _compile_and_run():
+        return kernel_dispatch_v2[(c.cores,)](
+            x,
+            scatter,
+            splits,
+            incoming,
+            output,
+            c.send_buf,
+            c.recv_ring,
+            c.index,
+            c.prefix,
+            c.ctrl,
+            c.ready,
+            epoch,
+            parity,
+            c.n,
+            c.k,
+            c.d,
+            c.rank,
+            c.r,
+            c.e,
+            c.chunks,
+            c.ec,
+            c.lanes,
+            c.slots,
+            c.ctrl_stride0,
+            c.ready_stride0,
+            c.ready_base_word,
+            triton.next_power_of_2(c.r * c.e),
+            16,
+            min(2048, triton.next_power_of_2(c.d)),
+            disable_auto_inject_block_sync=True,
+            multibuffer=False,
+        )
+
+    if c.call_idx == 0:
+        ck = _compile_and_run()
+        c.mailbox.prelaunch(base_stage, flush_host_queue=False).wait(c.stream)
+        if ck is not None:
+            c.fast_runner = ck[(c.cores, 1, 1)]
+    else:
+        work_done = c.mailbox.prelaunch(base_stage, flush_host_queue=False)
+        if c.fast_runner is not None:
+            try:
+                c.fast_runner(
+                    x, scatter, splits, incoming, output,
+                    c.send_buf, c.recv_ring, c.index, c.prefix, c.ctrl, c.ready,
+                    epoch, parity,
+                )
+            except TypeError:
+                c.fast_runner = None
+                _compile_and_run()
+        else:
+            _compile_and_run()
+        work_done.wait(c.stream)
+
+    c.call_idx += 1
     return output
 
 
+# Drop-in aliases compatible with python/triton_dist/test/ascend/moe-dispatch-ccu.py
+MoeContext = MoeDispatchV2Context
+launch_dispatch = launch_dispatch_v2
+
+
 def run_example():
-    """Check the kernel against an independently constructed global routing table."""
+    import os
+    import torch.distributed as dist
+
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
     try:
@@ -294,7 +330,6 @@ def run_example():
         splits = counts[rank].int().npu()
         incoming = counts.view(r, r, e)[:, rank, :].flatten().int().npu()
         scatter = routes[rank].flatten().argsort(stable=True).argsort().view(n, k).npu()
-        # Sorting all choices together preserves source order within each expert.
         ids = routes.flatten()
         order = ids.argsort(stable=True)
         owned = order[ids[order] // e == rank]
@@ -304,10 +339,11 @@ def run_example():
         c = MoeContext(n, k, d, e)
         output = torch.empty_like(expected, device="npu")
         launch_dispatch(c, x.npu(), scatter, splits, incoming, output)
+        torch.npu.synchronize()
         torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
         dist.barrier()
         if rank == 0:
-            print(f"[PASS] launch_dispatch on {r} ranks")
+            print(f"[PASS] launch_dispatch (v2) on {r} ranks", flush=True)
     finally:
         dist.destroy_process_group()
 

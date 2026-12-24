@@ -1,10 +1,27 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
 """Pythonic DSL wrapper around Ascend A5 IO-Die CCU program registration APIs."""
 
 from __future__ import annotations
 
 from contextlib import contextmanager
-import torch
 
 from ._ext import load_ccu_ext
 
@@ -32,22 +49,29 @@ CCU_REDUCE_MIN = 3
 CCU_COND_EQ = 0
 CCU_COND_NE = 1
 
-# CANN 9.2 can expose only four channel notifications (indices 0..3)
-# even when the thread requests eight. These are separate from DMA event bits.
+# CANN 9.2 exposes four channel notification indices (0..3) per channel.
 CCU_NOTIFY_REDUCE_READY = 1
 CCU_NOTIFY_P2P_READY = 2
 CCU_NOTIFY_DONE = 3
 
-TORCH_TO_CCU_DTYPE = {
-    torch.int8: CCU_DTYPE_INT8,
-    torch.uint8: CCU_DTYPE_UINT8,
-    torch.int16: CCU_DTYPE_INT16,
-    torch.int32: CCU_DTYPE_INT32,
-    torch.int64: CCU_DTYPE_INT64,
-    torch.float16: CCU_DTYPE_FP16,
-    torch.float32: CCU_DTYPE_FP32,
-    torch.bfloat16: CCU_DTYPE_BF16,
-}
+
+def __getattr__(name: str):
+    if name == "TORCH_TO_CCU_DTYPE":
+        import torch
+
+        mapping = {
+            torch.int8: CCU_DTYPE_INT8,
+            torch.uint8: CCU_DTYPE_UINT8,
+            torch.int16: CCU_DTYPE_INT16,
+            torch.int32: CCU_DTYPE_INT32,
+            torch.int64: CCU_DTYPE_INT64,
+            torch.float16: CCU_DTYPE_FP16,
+            torch.float32: CCU_DTYPE_FP32,
+            torch.bfloat16: CCU_DTYPE_BF16,
+        }
+        globals()["TORCH_TO_CCU_DTYPE"] = mapping
+        return mapping
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class CcuProgramBuilder:
@@ -55,15 +79,17 @@ class CcuProgramBuilder:
 
     Hardware invariants enforced/encouraged by this builder on Ascend A5:
       1. ``CcuWriteMemToMemReduce`` takes ``nbytes`` in **BYTES** (not element count).
-      2. Pipelined multi-peer/multi-slice DMAs should use distinct event bit positions
-         ``0..15`` and drain once via ``wait_event(ev, mask)`` rather than serializing
-         ``EventWait`` per slice.
+      2. Each ``CcuEvent`` handle allocated via ``event()`` / ``events(k)`` carries a
+         16-bit completion mask (``bit_index`` ``0..15``). For ``> 16`` concurrent
+         peers or slices, allocate multiple ``CcuEvent`` handles (up to ``32`` per
+         kernel = ``512`` event bits) and/or drain in pipelined waves rather than
+         serializing ``wait_event`` per slice.
       3. Coherent-L2 flag addresses polled via ``spin_wait_l2_flag`` should be 64-byte
          cacheline aligned.
     """
 
-    def __init__(self):
-        self._ext = load_ccu_ext()
+    def __init__(self, ext=None):
+        self._ext = load_ccu_ext() if ext is None else ext
         self._lbl_seq = 0
 
     def _next_label(self, prefix: str = "lbl") -> str:
@@ -89,6 +115,10 @@ class CcuProgramBuilder:
 
     def event(self) -> int:
         return self._ext.event_alloc()
+
+    def events(self, count: int) -> tuple[int, ...]:
+        """Allocate ``count`` 16-bit ``CcuEvent`` (``CKE``) handles (``16 * count`` event bits)."""
+        return tuple(self.event() for _ in range(int(count)))
 
     def local_addr(self, token_var: int | None = None) -> tuple[int, int, int]:
         addr = self._ext.local_addr_alloc()
@@ -208,13 +238,13 @@ class CcuProgramBuilder:
         return v_flag
 
 
-def register_ccu_program(ins_handle: int, name: str, build_fn, die_id: int = 1) -> int:
+def register_ccu_program(ins_handle: int, name: str, build_fn, die_id: int = 1, ext=None) -> int:
     """Compile and register a CCU program built with ``CcuProgramBuilder``."""
-    ext = load_ccu_ext()
+    active_ext = load_ccu_ext() if ext is None else ext
 
     def _cb():
-        builder = CcuProgramBuilder()
+        builder = CcuProgramBuilder(ext=active_ext)
         build_fn(builder)
         return 0
 
-    return ext.register_program(int(ins_handle), int(die_id), str(name), _cb)
+    return active_ext.register_program(int(ins_handle), int(die_id), str(name), _cb)

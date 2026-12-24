@@ -1,4 +1,22 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
 """Zero-AIV multi-port Ascend A5 IO-Die CCU collective communication primitives.
 
 All primitives operate on standard ``torch.npu`` tensors over ``UBC_CTP`` channels
@@ -52,7 +70,6 @@ def ccu_all_to_all_single(
         chunk_rows = input.shape[0] // w
         in_splits = [chunk_rows] * w
         out_splits = [chunk_rows] * w
-        # Compute remote send offsets directly without extra host communication
         in_byte_offs = [r * chunk_rows * row_bytes for r in range(w)]
         remote_dst_byte_offs = [rank * chunk_rows * row_bytes for _ in range(w)]
         send_nbytes = [chunk_rows * row_bytes] * w
@@ -69,7 +86,6 @@ def ccu_all_to_all_single(
         if sum(in_splits) > input.shape[0] or sum(out_splits) > output.shape[0]:
             raise ValueError(f"Split sums ({sum(in_splits)}, {sum(out_splits)}) exceed tensor dim 0 "
                              f"({input.shape[0]}, {output.shape[0]})")
-        # Gather everyone's output_split_sizes once to determine exact remote destination offsets
         all_out_splits: list[list[int]] = [[] for _ in range(w)]
         dist.all_gather_object(all_out_splits, out_splits, group=ctx.parent_group)
         for peer_r in range(w):
@@ -94,29 +110,26 @@ def ccu_all_to_all_single(
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
 
-    # Enqueue local self-slice copy on caller_stream BEFORE recording entry event for ccu_stream
-    # so in-place or aliased buffers cannot race with remote CCU reads.
     did_aten_copy = False
     local_rows = in_splits[rank]
-    if include_self and local_rows > 0 and data_ptr_neq(output, input, local_out_row_off,
-                                                        in_byte_offs[rank] // row_bytes):
+    if (include_self and local_rows > 0
+            and data_ptr_neq(output, input, local_out_row_off, in_byte_offs[rank] // row_bytes)):
         in_row_start = in_byte_offs[rank] // row_bytes
         output[local_out_row_off:local_out_row_off + local_rows].copy_(input[in_row_start:in_row_start + local_rows])
         did_aten_copy = True
 
     ctx.sync_entry_stream(caller_stream)
 
-    args: list[int] = [1 if pre_sync else 0, in_tok]
+    peer_quads: list[int] = []
     for peer in ctx.ordered_peers:
         peer_out_ptr, peer_out_tok = out_handles[peer]
-        args.extend((
+        peer_quads.extend((
             in_ptr + in_byte_offs[peer],
             peer_out_ptr + remote_dst_byte_offs[peer],
             peer_out_tok,
             send_nbytes[peer],
         ))
-    # Skip torch_npu host OpCommand drain when called directly on ctx.ccu_stream with no ATen copy
-    ctx.launch(ctx._k_p2p_multi, args, flush_host_queue=(not on_ccu_stream or did_aten_copy))
+    ctx.launch_p2p_multi(bool(pre_sync), in_tok, peer_quads, flush_host_queue=(not on_ccu_stream or did_aten_copy))
     return ctx.record_completion(caller_stream, async_op)
 
 
@@ -150,11 +163,11 @@ def ccu_all_to_all_v_gm(
     caller_stream = torch.npu.current_stream()
     ctx.sync_entry_stream(caller_stream)
 
-    args: list[int] = [desc_ptr, in_ptr, in_tok]
+    peer_pairs: list[int] = []
     for peer in ctx.ordered_peers:
         peer_out_ptr, peer_out_tok = out_handles[peer]
-        args.extend((peer_out_ptr, peer_out_tok))
-    ctx.launch(ctx._k_gm_a2av, args)
+        peer_pairs.extend((peer_out_ptr, peer_out_tok))
+    ctx.launch_gm_a2av(desc_ptr, in_ptr, in_tok, peer_pairs)
     return ctx.record_completion(caller_stream, async_op)
 
 
@@ -164,6 +177,7 @@ def ccu_all_gather_into_tensor(
     group: dist.ProcessGroup | None = None,
     async_op: bool = False,
     pre_sync: bool = True,
+    include_self: bool = True,
     cache_handles: bool = True,
 ) -> CcuWork | None:
     """Multi-port ``0-AIV`` IO-Die CCU ``AllGather`` pushing shards across all UB ports in parallel."""
@@ -184,17 +198,22 @@ def ccu_all_gather_into_tensor(
     in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
 
     caller_stream = torch.npu.current_stream()
+    on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
+    did_aten_copy = False
+    if include_self:
+        out_view = output.view(w, -1)
+        if int(out_view[rank].data_ptr()) != int(input.data_ptr()):
+            out_view[rank].copy_(input.view(-1))
+            did_aten_copy = True
+
     ctx.sync_entry_stream(caller_stream)
 
-    out_view = output.view(w, -1)
-    out_view[rank].copy_(input.view(-1))
-
     dst_off = rank * shard_bytes
-    args: list[int] = [1 if pre_sync else 0, in_tok]
+    peer_quads: list[int] = []
     for peer in ctx.ordered_peers:
         peer_out_ptr, peer_out_tok = out_handles[peer]
-        args.extend((in_ptr, peer_out_ptr + dst_off, peer_out_tok, shard_bytes))
-    ctx.launch(ctx._k_p2p_multi, args)
+        peer_quads.extend((in_ptr, peer_out_ptr + dst_off, peer_out_tok, shard_bytes))
+    ctx.launch_p2p_multi(bool(pre_sync), in_tok, peer_quads, flush_host_queue=(not on_ccu_stream or did_aten_copy))
     return ctx.record_completion(caller_stream, async_op)
 
 
@@ -205,20 +224,13 @@ def ccu_reduce_scatter_tensor(
     async_op: bool = False,
     cache_handles: bool = True,
 ) -> CcuWork | None:
-    """Multi-port ``0-AIV`` hardware atomic ``CcuWriteMemToMemReduce`` ``ReduceScatter`` (``BF16`` / ``FP32`` ``SUM``).
-
-    Each rank initializes ``output = input[rank]`` locally, and all ``W - 1`` remote
-    peers simultaneously push and atomically accumulate ``input[target_peer]`` into
-    ``target_peer``'s ``output`` in IO-Die CCU hardware (``0 AIV`` on sender and receiver).
-    """
+    """Multi-port ``0-AIV`` hardware atomic ``CcuWriteMemToMemReduce`` ``ReduceScatter`` (``FP16``/``BF16``/``FP32`` ``SUM``)."""
     if not input.is_contiguous() or not output.is_contiguous():
         raise ValueError("ccu_reduce_scatter_tensor requires contiguous tensors")
     if input.dtype != output.dtype:
         raise TypeError("input and output dtypes must match")
-    if input.dtype not in (torch.bfloat16, torch.float32):
-        raise TypeError(f"Hardware CCU WriteReduce supports torch.bfloat16 and torch.float32, got {input.dtype}")
-
     ctx = CcuContext.get(group)
+    kernel, _ = ctx.write_reduce_kernel_for_dtype(input.dtype)
     w = ctx.world_size
     rank = ctx.rank
     if input.numel() != output.numel() * w:
@@ -229,18 +241,20 @@ def ccu_reduce_scatter_tensor(
     in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
 
     caller_stream = torch.npu.current_stream()
-    # Copy local shard into output BEFORE recording ready_ev so the pre-barrier
-    # guarantees output initialization has retired on every rank before remote atomic writes arrive!
+    on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
     in_view = input.view(w, -1)
-    output.view(-1).copy_(in_view[rank])
+    did_aten_copy = False
+    if int(output.data_ptr()) != int(in_view[rank].data_ptr()):
+        output.view(-1).copy_(in_view[rank])
+        did_aten_copy = True
     ctx.sync_entry_stream(caller_stream)
 
-    kernel = ctx._k_reduce_bf16 if input.dtype == torch.bfloat16 else ctx._k_reduce_fp32
-    args: list[int] = [in_tok, shard_bytes]
+    peer_triples: list[int] = []
     for peer in ctx.ordered_peers:
         peer_out_ptr, peer_out_tok = out_handles[peer]
-        args.extend((in_ptr + peer * shard_bytes, peer_out_ptr, peer_out_tok))
-    ctx.launch(kernel, args)
+        peer_triples.extend((in_ptr + peer * shard_bytes, peer_out_ptr, peer_out_tok))
+    ctx.launch_write_reduce(kernel, in_tok, shard_bytes, peer_triples, flush_host_queue=(not on_ccu_stream
+                                                                                         or did_aten_copy))
     return ctx.record_completion(caller_stream, async_op)
 
 
@@ -252,19 +266,14 @@ def ccu_all_to_all_reduce(
     async_op: bool = False,
     cache_handles: bool = True,
 ) -> CcuWork | None:
-    """Multi-port ``0-AIV`` shared-destination MoE Combine / AllReduce via hardware ``CcuWriteMemToMemReduce``.
-
-    ``peer_inputs`` has shape ``[world_size, *output.shape]`` (``BF16`` or ``FP32``), where
-    ``peer_inputs[r]`` is this rank's pre-weighted contribution destined for rank ``r``'s
-    ``output``. When ``initialize_from_self=True``, ``output`` is initialized to ``peer_inputs[rank]``;
-    when ``False``, remote contributions accumulate on top of the existing values in ``output``.
-    """
+    """Multi-port ``0-AIV`` shared-destination MoE Combine via hardware ``CcuWriteMemToMemReduce``."""
     if not peer_inputs.is_contiguous() or not output.is_contiguous():
         raise ValueError("ccu_all_to_all_reduce requires contiguous tensors")
-    if peer_inputs.dtype != output.dtype or output.dtype not in (torch.bfloat16, torch.float32):
-        raise TypeError("ccu_all_to_all_reduce requires matching BF16 or FP32 tensors")
+    if peer_inputs.dtype != output.dtype:
+        raise TypeError(f"dtype mismatch: {peer_inputs.dtype} vs {output.dtype}")
 
     ctx = CcuContext.get(group)
+    kernel, _ = ctx.write_reduce_kernel_for_dtype(output.dtype)
     w = ctx.world_size
     rank = ctx.rank
     if peer_inputs.shape[0] != w or peer_inputs[0].numel() != output.numel():
@@ -275,16 +284,58 @@ def ccu_all_to_all_reduce(
     in_ptr, in_tok = ctx.tensor_ptr_and_token(peer_inputs)
 
     caller_stream = torch.npu.current_stream()
-    caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
     if initialize_from_self:
         output.view(-1).copy_(peer_inputs[rank].view(-1))
     ctx.sync_entry_stream(caller_stream)
 
-    kernel = ctx._k_reduce_bf16 if output.dtype == torch.bfloat16 else ctx._k_reduce_fp32
-    args: list[int] = [in_tok, nbytes]
+    peer_triples: list[int] = []
     for peer in ctx.ordered_peers:
         peer_out_ptr, peer_out_tok = out_handles[peer]
-        args.extend((in_ptr + peer * nbytes, peer_out_ptr, peer_out_tok))
-    ctx.launch(kernel, args, flush_host_queue=(not on_ccu_stream or initialize_from_self))
+        peer_triples.extend((in_ptr + peer * nbytes, peer_out_ptr, peer_out_tok))
+    ctx.launch_write_reduce(kernel, in_tok, nbytes, peer_triples, flush_host_queue=(not on_ccu_stream
+                                                                                    or initialize_from_self))
     return ctx.record_completion(caller_stream, async_op)
+
+
+def ccu_all_reduce(
+    output: torch.Tensor,
+    input: torch.Tensor,
+    group: dist.ProcessGroup | None = None,
+    async_op: bool = False,
+    cache_handles: bool = True,
+) -> CcuWork | None:
+    """Bandwidth-optimal ``0-AIV`` ``AllReduce`` (``FP16``/``BF16``/``FP32`` ``SUM``) via ``WriteReduce`` RS + AG."""
+    if not input.is_contiguous() or not output.is_contiguous():
+        raise ValueError("ccu_all_reduce requires contiguous tensors")
+    if input.dtype != output.dtype or input.shape != output.shape:
+        raise ValueError("ccu_all_reduce requires matching input and output shape and dtype")
+
+    ctx = CcuContext.get(group)
+    ctx.write_reduce_kernel_for_dtype(input.dtype)
+    w = ctx.world_size
+    numel = input.numel()
+    if numel == 0:
+        return None
+
+    if numel % w == 0:
+        shard = ctx.get_workspace("ar_shard", (numel // w, ), input.dtype)
+        ccu_reduce_scatter_tensor(shard, input.view(-1), group=group, async_op=False, cache_handles=cache_handles)
+        return ccu_all_gather_into_tensor(output.view(-1), shard, group=group, async_op=async_op, include_self=True,
+                                          cache_handles=cache_handles)
+
+    padded = ((numel + w - 1) // w) * w
+    pad_in = ctx.get_workspace("ar_pad_in", (padded, ), input.dtype)
+    pad_out = ctx.get_workspace("ar_pad_out", (padded, ), input.dtype)
+    shard = ctx.get_workspace("ar_pad_shard", (padded // w, ), input.dtype)
+    pad_in[:numel].copy_(input.view(-1))
+    pad_in[numel:].zero_()
+    ccu_reduce_scatter_tensor(shard, pad_in, group=group, async_op=False, cache_handles=True)
+    ccu_all_gather_into_tensor(pad_out, shard, group=group, async_op=False, include_self=True, cache_handles=True)
+    output.view(-1).copy_(pad_out[:numel])
+    if async_op:
+        ev = ctx.next_async_event()
+        cs = torch.npu.current_stream()
+        ev.record(cs)
+        return CcuWork(cs, ev)
+    return None

@@ -1,45 +1,48 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Coherent-L2 @triton.jit <-> IO-Die CCU pipelined mailbox (zero aclshmem / zero D2H).
 
-Enables any ``@triton.jit`` compute kernel on Ascend A5 to publish dynamic
-``(src_byte_offset, dst_byte_offset, nbytes)`` descriptors and wake a pre-launched
-IO-Die ``CCU`` DMA sidecar mid-kernel via 32B/64B-aligned ``PIPE_MTE3`` coherent-L2
-writes, with zero host synchronization and zero ``UB_MEM`` / ``aclshmem`` dependency.
+Supports:
+  1. Ordinary multi-slot mode (with arbitrary slice fan-out via multi-event wave pipelining).
+  2. Chunked pipelined exchange mode (``num_chunks = 2..8``) with per-chunk coherent-L2 ready lines.
+  3. Dual-channel ``UBC_CTP`` striping (``num_channels = 2``) splitting payloads across two UB channels per peer.
 """
 
 from __future__ import annotations
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
-import torch
 import triton
 import triton.language as tl
 
-from .context import CcuContext, CcuWork
 from .program import CCU_COND_EQ, CCU_COND_NE, CCU_NOTIFY_DONE, CCU_NOTIFY_P2P_READY, CcuProgramBuilder
 
-# Per-stage control buffer layout (136 x int64 = 1088 bytes, 64B cacheline aligned):
-#   words[0..7]    (+0 B,   64 B): word[0] = wakeup flag (0=idle, 1=ready)
-#   words[8..67]   (+64 B, 480 B): up to 15 slice descriptors, 4 x int64 (32 B) each:
-#                                  [src_byte_off, dst_byte_off, step_bytes, tail_bytes]
-#   words[68..69]: chunk count and optional step in bytes (both zero in ordinary mode)
-#   words[72..135] (+576 B, 512 B): up to 8 local-slot ready cachelines, 8 x int64 (64 B) each:
-#                                   word[72 + slot * 8] = completed_epoch
-_CTRL_STAGE_WORDS = 136
+if TYPE_CHECKING:
+    import torch
+    from .context import CcuContext, CcuWork
+
 _DESC_BASE_WORD = 8
 _DESC_STRIDE_WORDS = 4
 _CHUNK_CONFIG_WORD = 68
 _STEP_CONFIG_WORD = 69
 _READY_SRC_BASE_WORD = 72
 _READY_STRIDE_WORDS = 8  # 64 bytes per ready slot
-MAX_CCU_WRITE_BYTES = 256 * 1024 * 1024  # CANN CCU_MAX_COMM_DATA
-READY_STRIDE = tl.constexpr(_READY_STRIDE_WORDS)  # int64 elements between dl.wait signals
+MAX_CCU_WRITE_BYTES = 256 * 1024 * 1024
+READY_STRIDE = tl.constexpr(_READY_STRIDE_WORDS)
 _CHUNK_CONFIG = tl.constexpr(_CHUNK_CONFIG_WORD)
 _STEP_CONFIG = tl.constexpr(_STEP_CONFIG_WORD)
 _MAX_WRITE = tl.constexpr(MAX_CCU_WRITE_BYTES)
 
 
+def compute_ready_base_word(num_slices: int) -> int:
+    """Return 64B-aligned ``ready_base_word`` (``72`` whenever ``num_slices <= 15``)."""
+    if int(num_slices) <= 15:
+        return _READY_SRC_BASE_WORD
+    padded_slices = max(16, ((int(num_slices) + 1) // 2) * 2)
+    return _DESC_BASE_WORD + padded_slices * _DESC_STRIDE_WORDS
+
+
 def plan_chunk_rows(rows: int, row_bytes: int, tile_rows: int, num_chunks: int) -> tuple[int, int]:
-    """Return (rows per chunk, actual chunks) for a contiguous, tile-aligned put."""
+    """Return ``(rows per chunk, actual chunks)`` for a contiguous, tile-aligned put."""
     if type(num_chunks) is not int or not 1 <= num_chunks <= 8:
         raise ValueError("num_chunks must be an integer in [1, 8]")
     if min(rows, row_bytes, tile_rows) < 1:
@@ -61,11 +64,9 @@ def ccu_publish_slice_desc(
     dst_byte_off,
     nbytes,
 ):
-    """Publish one logical put. The CCU only needs additions to walk the chunks."""
+    """Publish one logical put descriptor (supports both ordinary and chunked mailbox modes)."""
     lanes = tl.arange(0, 4)
     z64 = tl.zeros((), dtype=tl.int64)
-    # The immutable stage header keeps the device on the host's schedule.
-    # Ordinary mode uses the original [src, dst, nbytes, 0] layout.
     chunks = tl.load(stage_ctrl_ptr + _CHUNK_CONFIG)
     step = nbytes + z64
     tail = z64
@@ -75,8 +76,6 @@ def ccu_publish_slice_desc(
             step = requested
         else:
             step = step // chunks
-            # Near the physical limit the remainder may make the last
-            # write too large. Spread that remainder over the earlier writes.
             step += (nbytes - (chunks - 1) * step > _MAX_WRITE).to(tl.int64)
         tail = nbytes - (chunks - 1) * step
     val = tl.zeros((4, ), dtype=tl.int64)
@@ -93,12 +92,13 @@ def ccu_publish_ready_value(
     stage_ctrl_ptr,
     local_slot_idx,
     epoch_val,
+    READY_BASE_WORD: tl.constexpr = 72,
 ):
     """Stage a 64-byte aligned ready-epoch cacheline in ``stage_ctrl_ptr`` via ``PIPE_MTE3``."""
     lanes = tl.arange(0, READY_STRIDE)
     z64 = tl.zeros((), dtype=tl.int64)
     val = tl.where(lanes == 0, epoch_val + z64, z64)
-    base = 72 + local_slot_idx * READY_STRIDE
+    base = READY_BASE_WORD + local_slot_idx * READY_STRIDE
     tl.store(stage_ctrl_ptr + base + lanes, val)
 
 
@@ -109,42 +109,28 @@ def ccu_wakeup_stage(stage_ctrl_ptr):
     lanes = tl.arange(0, 8)
     flag_line = tl.where(lanes == 0, 1, 0).to(tl.int64)
     tl.store(stage_ctrl_ptr + lanes, flag_line)
-    # Publish the wakeup before a following scalar dl.wait can block this
-    # program. Otherwise both the CCU and the consumer may wait for each other.
     tl.debug_barrier()
 
 
-class CcuPipelinedMailbox:
-    """Ring-staged coherent-L2 mailbox pairing ``@triton.jit`` producers with IO-Die ``CCU`` DMA.
+@triton.jit
+def ccu_wait_slot_ready(
+    stage_ready_ptr,
+    owner_rank,
+    local_slot_idx,
+    expected_epoch,
+    NUM_LOCAL_SLOTS: tl.constexpr,
+):
+    """Spin-poll a 64B-aligned ready cacheline via ``PIPE_MTE2`` vector load until ``>= expected_epoch``."""
+    lanes = tl.arange(0, 8)
+    slot_base = (owner_rank * NUM_LOCAL_SLOTS + local_slot_idx) * 8
+    cur = tl.sum(tl.where(lanes == 0, tl.load(stage_ready_ptr + slot_base + lanes), 0), axis=0)
+    while cur < expected_epoch:
+        tl.debug_barrier()
+        cur = tl.sum(tl.where(lanes == 0, tl.load(stage_ready_ptr + slot_base + lanes), 0), axis=0)
 
-    Parameters
-    ----------
-    ctx : CcuContext
-        Active IO-Die CCU context.
-    src_tensor : torch.Tensor
-        Local source buffer written by the Triton producer kernel.
-    dst_tensor : torch.Tensor
-        Local destination inbox buffer written remotely by peers' IO-Die CCU engines.
-    num_local_slots : int
-        Independent descriptors per peer (default 4 in ordinary mode, 1 in chunked mode).
-        At most 15 (slot, peer) pairs fit in one stage.
-    num_stages : int
-        Number of ring stages (default ``4``).
-    sync_on_complete : bool
-        In ordinary mode, finish with a barrier across all ranks (default True).
-        In chunked mode the final chunk always includes this synchronization.
-    sync_on_start : bool
-        After wakeup, wait for all ranks before writing. Use when the previous
-        kernel may still be reading the same inbox on another rank. Enabled by default
-        in chunked mode.
-    num_chunks : int
-        With 1 (default) the CCU signals each destination after the whole batch.
-        With 2..8 all ranks exchange one contiguous put per peer and publish a
-        local epoch per chunk after all incoming and outgoing writes for it finish.
-    chunk_bytes : int, optional
-        Size of each non-final chunk, e.g. a whole number of rows. By default
-        use floor(nbytes / num_chunks) and include the remainder in the last chunk.
-    """
+
+class CcuPipelinedMailbox:
+    """Ring-staged coherent-L2 mailbox pairing ``@triton.jit`` producers with IO-Die ``CCU`` DMA."""
 
     def __init__(
         self,
@@ -158,40 +144,56 @@ class CcuPipelinedMailbox:
         *,
         num_chunks: int = 1,
         chunk_bytes: int | None = None,
+        num_channels: int = 1,
+        publish_ready: bool = True,
+        stages_per_launch: int = 1,
     ):
+        import torch
+
         self.ctx = ctx
         if type(num_chunks) is not int or not 1 <= num_chunks <= 8:
             raise ValueError("num_chunks must be an integer in [1, 8]")
         if chunk_bytes is not None and (num_chunks == 1 or type(chunk_bytes) is not int
                                         or not 1 <= chunk_bytes <= MAX_CCU_WRITE_BYTES):
             raise ValueError("chunk_bytes requires num_chunks > 1 and a size in [1, 256 MiB]")
+        if num_channels not in (1, 2):
+            raise ValueError(f"num_channels must be 1 or 2, got {num_channels}")
         if num_local_slots is None:
             num_local_slots = 1 if num_chunks > 1 else 4
         if num_chunks > 1 and num_local_slots != 1:
             raise ValueError("chunked mode uses one logical put per peer, set num_local_slots=1")
+        if type(stages_per_launch) is not int or stages_per_launch < 1:
+            raise ValueError("stages_per_launch must be a positive integer")
+        if num_chunks > 1 and stages_per_launch != 1:
+            raise ValueError("stages_per_launch > 1 is only supported when num_chunks == 1")
+
         self.num_chunks = num_chunks
+        self.num_channels = int(num_channels)
+        self.publish_ready = bool(publish_ready)
+        self.stages_per_launch = int(stages_per_launch)
         self.num_local_slots = int(num_local_slots)
         self.num_stages = int(num_stages)
+        if self.num_stages % self.stages_per_launch != 0:
+            raise ValueError("num_stages must be divisible by stages_per_launch")
         self.sync_on_complete = bool(sync_on_complete)
         self.sync_on_start = num_chunks > 1 if sync_on_start is None else bool(sync_on_start)
         if self.num_stages < 1:
             raise ValueError("num_stages must be positive")
+        if self.num_local_slots < 1:
+            raise ValueError("num_local_slots must be positive")
+
         self.n_peers = ctx.n_peers
         self.num_slices = self.num_local_slots * self.n_peers
-        if not (1 <= self.num_local_slots <= 8):
-            raise ValueError(f"num_local_slots must be in [1, 8], got {self.num_local_slots}")
-        if self.num_slices > 15:
-            raise ValueError(f"num_local_slots ({self.num_local_slots}) * n_peers ({self.n_peers}) = {self.num_slices} "
-                             "exceeds single-burst 15-bit hardware event budget")
+        self.ready_base_word = compute_ready_base_word(self.num_slices)
+        self.ctrl_stage_words = self.ready_base_word + max(8, self.num_local_slots) * _READY_STRIDE_WORDS
 
         self.src_tensor = src_tensor
         self.dst_tensor = dst_tensor
-        self.ctrl_tensor = torch.zeros((self.num_stages, _CTRL_STAGE_WORDS), dtype=torch.int64, device=ctx.device)
+        self.ctrl_tensor = torch.zeros((self.num_stages, self.ctrl_stage_words), dtype=torch.int64, device=ctx.device)
         if num_chunks > 1:
             self.ctrl_tensor[:, _CHUNK_CONFIG_WORD] = num_chunks
             self.ctrl_tensor[:, _STEP_CONFIG_WORD] = chunk_bytes or 0
-        # Ordinary mode indexes ready by sender. Chunked mode has one local
-        # line per chunk, so even a late consumer can observe its exact epoch.
+
         ready_lines = num_chunks if num_chunks > 1 else ctx.world_size
         self.ready_tensor = torch.zeros(
             (self.num_stages, ready_lines, self.num_local_slots, _READY_STRIDE_WORDS),
@@ -208,146 +210,244 @@ class CcuPipelinedMailbox:
         if num_chunks == 1:
             self.peer_ready_handles = ctx.exchange_tensor_handles(self.ready_tensor, cache=True)
 
-        # Hcomm registrations live as long as the context. Bind addresses as
-        # launch arguments so a shape sweep can reuse one registration.
         self._stage_args = [self._launch_args(s) for s in range(self.num_stages)]
         if num_chunks > 1:
-            self._kernel_handle = self._register_chunked_kernel(ctx, num_chunks, self.sync_on_start)
+            self._kernel_handle = self._register_chunked_kernel(
+                ctx, num_chunks, self.sync_on_start, self.sync_on_complete, self.num_channels)
         else:
             self._kernel_handle = self._register_sidecar_kernel(
-                ctx, self.num_local_slots, self.sync_on_start, self.sync_on_complete)
+                ctx,
+                self.num_local_slots,
+                self.ready_base_word,
+                self.ctrl_stage_words,
+                self.sync_on_start,
+                self.sync_on_complete,
+                self.num_channels,
+                self.publish_ready,
+                self.stages_per_launch,
+            )
 
     def stage_ctrl(self, stage: int) -> torch.Tensor:
-        """Return the ``[136]`` ``int64`` control slice for ``stage`` to pass into ``@triton.jit``."""
         return self.ctrl_tensor[stage % self.num_stages]
 
     def stage_ready(self, stage: int) -> torch.Tensor:
-        """Return int64 lines indexed by [sender, slot, lane] or [chunk, 0, lane].
-
-        After a device commit, use dl.wait on lane 0 of slot 0. The line
-        index is sender * num_local_slots or chunk, in units of READY_STRIDE.
-        Keep this epoch visible until all consumers have read their data.
-        """
         return self.ready_tensor[stage % self.num_stages]
 
     def peer_ordinal(self, target_rank: int) -> int:
-        """Return ``0 .. n_peers - 1`` ordinal matching ``ctx.ordered_peers``."""
         return self.ctx.ordered_peers.index(target_rank)
 
     def slice_index(self, local_slot: int, peer_ord: int) -> int:
-        """Return ``slice_idx`` expected by ``ccu_publish_slice_desc``."""
         return local_slot * self.n_peers + peer_ord
 
     def _launch_args(self, s: int) -> tuple[int, ...]:
-        stage_ctrl_ptr = self.ctrl_base_ptr + s * _CTRL_STAGE_WORDS * 8
+        stage_ctrl_ptr = self.ctrl_base_ptr + s * self.ctrl_stage_words * 8
         if self.num_chunks > 1:
             ready_ptr = self.ready_base_ptr + s * self.num_chunks * _READY_STRIDE_WORDS * 8
             args = [stage_ctrl_ptr, self.src_ptr, self.src_tok, ready_ptr]
             for peer in self.ctx.ordered_peers:
                 args.extend(self.peer_dst_handles[peer])
             return tuple(args)
-        stage_ready_byte_off = ((s * self.ctx.world_size + self.ctx.rank) * self.num_local_slots * _READY_STRIDE_WORDS *
-                                8)
+        stage_ready_byte_off = (
+            (s * self.ctx.world_size + self.ctx.rank) * self.num_local_slots * _READY_STRIDE_WORDS * 8
+        )
         args = [stage_ctrl_ptr, self.src_ptr, self.src_tok, self.ctrl_tok]
         for peer in self.ctx.ordered_peers:
             rp, rt = self.peer_ready_handles[peer]
             args.extend((*self.peer_dst_handles[peer], rp + stage_ready_byte_off, rt))
         return tuple(args)
 
-    def prelaunch(self, stage: int) -> CcuWork:
-        """Launch the spinning IO-Die CCU sidecar on ``ctx.ccu_stream`` and return a ``CcuWork`` handle."""
-        # Drain pending event records before the direct Hcomm launch. Otherwise
-        # back-to-back prelaunches can overtake the preceding completion event,
-        # leaving the producer that should wake this stage blocked on that event.
-        self.ctx.launch(self._kernel_handle, self._stage_args[stage % self.num_stages])
+    def prelaunch(self, stage: int, flush_host_queue: bool = True, record_event: bool = True) -> CcuWork | None:
+        """Launch the spinning IO-Die CCU sidecar on ``ctx.ccu_stream`` and optionally return a ``CcuWork`` handle."""
+        stage_args = self._stage_args[stage % self.num_stages]
+        if record_event and not flush_host_queue:
+            return self.ctx.launch_and_record(self._kernel_handle, stage_args)
+        from .context import CcuWork
+
+        self.ctx.launch(self._kernel_handle, stage_args, flush_host_queue=flush_host_queue)
+        if not record_event:
+            return None
         done_ev = self.ctx.next_async_event()
         done_ev.record(self.ctx.ccu_stream)
         return CcuWork(self.ctx.ccu_stream, done_ev)
 
     @staticmethod
     @lru_cache(maxsize=None)
-    def _register_sidecar_kernel(ctx: CcuContext, num_slots: int, sync_on_start: bool, sync_on_complete: bool) -> int:
+    def _register_sidecar_kernel(
+        ctx: CcuContext,
+        num_slots: int,
+        ready_base_word: int,
+        ctrl_stage_words: int,
+        sync_on_start: bool,
+        sync_on_complete: bool,
+        num_channels: int = 1,
+        publish_ready: bool = True,
+        stages_per_launch: int = 1,
+    ) -> int:
         n_peers = ctx.n_peers
-        chs = ctx.channels
-        all_peer_mask = (1 << n_peers) - 1
+        num_slices = num_slots * n_peers
+        lanes = ctx.get_channel_lanes(num_channels)
+        chs0 = lanes[0]
+        pay_num_evs, pay_wave_cap = ctx._wave_params(num_slices)
+        sig_num_evs, sig_wave_cap = ctx._wave_params(n_peers)
 
         def _build(b: CcuProgramBuilder):
             args = b.args(4 + 4 * n_peers)
             a_ctrl_ptr, v_src_base, v_src_tok, v_ctrl_tok = args[:4]
             v_pdst_base, v_pdst_tok = args[4::4], args[5::4]
-            ra_sig = [b.remote_addr(token) for token in args[7::4]]
-            for addr, ptr in zip(ra_sig, args[6::4]):
-                b.set_addr(addr, ptr)
-            ev_pay = b.event()
-            ev_sig = b.event()
+            v_prdy_ptr, v_prdy_tok = args[6::4], args[7::4]
 
+            evs_pay_pair = (b.events(pay_num_evs), b.events(pay_num_evs) if (not publish_ready and stages_per_launch > 1) else ())
+            evs_sig_pair = (
+                (b.events(sig_num_evs), b.events(sig_num_evs))
+                if (publish_ready and stages_per_launch > 1)
+                else (b.events(sig_num_evs) if publish_ready else (), ())
+            )
             v_sig_bytes = b.var(num_slots * _READY_STRIDE_WORDS * 8)
 
-            la_pay = [[b.local_addr(v_src_tok) for _ in range(n_peers)] for _ in range(num_slots)]
-            ra_pay = [[b.remote_addr(v_pdst_tok[pi]) for pi in range(n_peers)] for _ in range(num_slots)]
-            v_sent = [[b.var(0) for _ in range(n_peers)] for _ in range(num_slots)]
+            la_pay = b.local_addr(v_src_tok)
+            ra_pay = b.remote_addr()
             la_sig = b.local_addr(v_ctrl_tok)
+            ra_sig = b.remote_addr()
+            cap_slices = min(num_slices, pay_wave_cap)
+            v_sent_pair = (
+                [b.var(0) for _ in range(cap_slices)],
+                [b.var(0) for _ in range(cap_slices)] if (not publish_ready and stages_per_launch > 1) else [],
+            )
 
             v_off = b.var(0)
             v_dptr = b.var(0)
             v_eptr = b.var(0)
             v_tmp = b.var(0)
             v_zero = b.var(0)
+            v_spin_flag = b.var(0)
+            v_spin_cnt = b.var(0)
+            v_spin_one = b.var(1)
             blk = b.block_vars(3)
+            v_ctrl_step = b.var(ctrl_stage_words * 8) if stages_per_launch > 1 else 0
+            v_rdy_step = b.var(ctx.world_size * num_slots * _READY_STRIDE_WORDS * 8) if (stages_per_launch > 1 and publish_ready) else 0
 
-            # 1. Spin in IO-Die CCU hardware on coherent-L2 flag (*a_ctrl_ptr != 0)
-            b.spin_wait_l2_flag(a_ctrl_ptr, timeout_iters=50_000_000, reset_to_zero=True)
-            if sync_on_start:
-                b.barrier_all(chs, slot=CCU_NOTIFY_P2P_READY)
+            def _spin_wait_reused(ptr_var: int, tag: str):
+                b.assign_imm(v_spin_flag, 0)
+                b.assign_imm(v_spin_cnt, 0)
+                b._ext.dowhile_begin(f"l2s_{tag}")
+                b.load_gm(ptr_var, v_spin_flag, 1)
+                b.add(v_spin_cnt, v_spin_one, dst_var=v_spin_cnt)
+                with b.if_block(v_spin_cnt, 50_000_000, CCU_COND_EQ, label=f"l2t_{tag}"):
+                    b.assign_imm(v_spin_flag, 2)
+                b._ext.dowhile_end(v_spin_flag, 0, CCU_COND_EQ, f"l2s_{tag}")
+                b.store_gm(ptr_var, v_zero, 1)
 
-            # 2. Issue all (slot, peer) CcuWriteMemToMem DMAs back-to-back across distinct event bits
-            #    and clear consumed nbytes in GM so wrapped ring stages never replay stale slices.
-            for slot in range(num_slots):
-                for pi in range(n_peers):
-                    slice_id = slot * n_peers + pi
+            def _issue_wave_slices(evs_pay, v_sent, w_start: int, w_end: int, tag: str):
+                for slice_id in range(w_start, w_end):
+                    wi = slice_id - w_start
+                    ev = evs_pay[wi // 16]
+                    bit = wi % 16
+                    slot = slice_id // n_peers
+                    pi = slice_id % n_peers
+                    ch = lanes[slot % num_channels][pi]
                     desc_byte_off = (_DESC_BASE_WORD + slice_id * _DESC_STRIDE_WORDS) * 8
                     b.assign_imm(v_off, desc_byte_off)
                     b.add(a_ctrl_ptr, v_off, dst_var=v_dptr)
                     b.load_gm(v_dptr, blk[0], 3)
-                    b.assign_imm(v_sent[slot][pi], 0)
-                    with b.if_block(blk[2], 0, CCU_COND_NE, f"mb_w_{slice_id}"):
-                        b.assign_imm(v_sent[slot][pi], 1)
+                    b.assign_imm(v_sent[wi], 0)
+                    with b.if_block(blk[2], 0, CCU_COND_NE, f"mb_w_{tag}_{slice_id}"):
+                        b.assign_imm(v_sent[wi], 1)
                         b.add(v_src_base, blk[0], dst_var=v_tmp)
-                        b.set_addr(la_pay[slot][pi], v_tmp)
+                        b.set_addr(la_pay, v_tmp)
                         b.add(v_pdst_base[pi], blk[1], dst_var=v_tmp)
-                        b.set_addr(ra_pay[slot][pi], v_tmp)
-                        b.write_mem(chs[pi], ra_pay[slot][pi], la_pay[slot][pi], blk[2], ev_pay, slice_id)
+                        b.set_addr(ra_pay, v_tmp, v_pdst_tok[pi])
+                        b.write_mem(ch, ra_pay, la_pay, blk[2], ev, bit)
                         b.assign_imm(v_off, 16)
                         b.add(v_dptr, v_off, dst_var=v_tmp)
                         b.store_gm(v_tmp, v_zero, 1)
 
-            # 3. Single pipelined ACK drain across all active slices
-            for slot in range(num_slots):
-                for pi in range(n_peers):
-                    slice_id = slot * n_peers + pi
-                    with b.if_block(v_sent[slot][pi], 1, CCU_COND_EQ, f"mb_ew_{slice_id}"):
-                        b.wait_event(ev_pay, 1 << slice_id)
+            def _wait_wave_slices(evs_pay, v_sent, w_start: int, w_end: int, tag: str):
+                for slice_id in range(w_start, w_end):
+                    wi = slice_id - w_start
+                    ev = evs_pay[wi // 16]
+                    bit = wi % 16
+                    with b.if_block(v_sent[wi], 1, CCU_COND_EQ, f"mb_ew_{tag}_{slice_id}"):
+                        b.wait_event(ev, 1 << bit)
 
-            # 4. Contiguous 64B-aligned ready-epoch burst per peer
-            b.assign_imm(v_off, _READY_SRC_BASE_WORD * 8)
-            b.add(a_ctrl_ptr, v_off, dst_var=v_eptr)
-            b.set_addr(la_sig, v_eptr)
-            for pi in range(n_peers):
-                b.write_mem(chs[pi], ra_sig[pi], la_sig, v_sig_bytes, ev_sig, pi)
-            b.wait_event(ev_sig, all_peer_mask)
+            if not publish_ready and stages_per_launch > 1 and num_slices <= pay_wave_cap:
+                # Double-buffered sub-stage DMA pipeline: queue sub-stage `tick` onto UB DMA BEFORE draining `tick - 1`!
+                for tick in range(stages_per_launch + 1):
+                    if tick < stages_per_launch:
+                        cur = tick & 1
+                        if tick > 0:
+                            b.add(a_ctrl_ptr, v_ctrl_step, dst_var=a_ctrl_ptr)
+                        _spin_wait_reused(a_ctrl_ptr, f"nr_{tick}")
+                        if sync_on_start and tick == 0:
+                            b.barrier_all(chs0, slot=CCU_NOTIFY_P2P_READY)
+                        _issue_wave_slices(evs_pay_pair[cur], v_sent_pair[cur], 0, num_slices, f"nr_{tick}")
+                    if tick > 0:
+                        prev = (tick - 1) & 1
+                        _wait_wave_slices(evs_pay_pair[prev], v_sent_pair[prev], 0, num_slices, f"nr_{tick - 1}")
+            else:
+                prev_sig_masks: list[tuple[int, int]] = []
+                for sub in range(stages_per_launch):
+                    if sub > 0:
+                        b.add(a_ctrl_ptr, v_ctrl_step, dst_var=a_ctrl_ptr)
+                        if publish_ready:
+                            for pi in range(n_peers):
+                                b.add(v_prdy_ptr[pi], v_rdy_step, dst_var=v_prdy_ptr[pi])
+                    _spin_wait_reused(a_ctrl_ptr, f"s_{sub}")
+                    if sync_on_start and sub == 0:
+                        b.barrier_all(chs0, slot=CCU_NOTIFY_P2P_READY)
+
+                    for w_start in range(0, num_slices, pay_wave_cap):
+                        w_end = min(num_slices, w_start + pay_wave_cap)
+                        _issue_wave_slices(evs_pay_pair[0], v_sent_pair[0], w_start, w_end, f"s{sub}")
+                        if w_start == 0 and prev_sig_masks:
+                            for ev_h, msk in prev_sig_masks:
+                                b.wait_event(ev_h, msk)
+                            prev_sig_masks = []
+                        _wait_wave_slices(evs_pay_pair[0], v_sent_pair[0], w_start, w_end, f"s{sub}")
+
+                    if publish_ready:
+                        cur_sigs = evs_sig_pair[sub & 1] if stages_per_launch > 1 else evs_sig_pair[0]
+                        b.assign_imm(v_off, ready_base_word * 8)
+                        b.add(a_ctrl_ptr, v_off, dst_var=v_eptr)
+                        b.set_addr(la_sig, v_eptr)
+                        for w_start in range(0, n_peers, sig_wave_cap):
+                            w_end = min(n_peers, w_start + sig_wave_cap)
+                            sig_masks = [0] * sig_num_evs
+                            for pi in range(w_start, w_end):
+                                wi = pi - w_start
+                                gi = wi // 16
+                                bit = wi % 16
+                                b.set_addr(ra_sig, v_prdy_ptr[pi], v_prdy_tok[pi])
+                                sig_masks[gi] |= b.write_mem(chs0[pi], ra_sig, la_sig, v_sig_bytes, cur_sigs[gi], bit)
+                            if stages_per_launch > 1 and sub + 1 < stages_per_launch and w_end == n_peers:
+                                prev_sig_masks = [(cur_sigs[gi], mask) for gi, mask in enumerate(sig_masks) if mask]
+                            else:
+                                for gi, mask in enumerate(sig_masks):
+                                    b.wait_event(cur_sigs[gi], mask)
+
+                for ev_h, msk in prev_sig_masks:
+                    b.wait_event(ev_h, msk)
+
             if sync_on_complete:
-                b.barrier_all(chs)
+                b.barrier_all(chs0, slot=CCU_NOTIFY_DONE)
 
         return ctx.register_program("pipelined_mailbox", _build)
 
     @staticmethod
     @lru_cache(maxsize=None)
-    def _register_chunked_kernel(ctx: CcuContext, num_chunks: int, sync_on_start: bool, sync_on_complete: bool=False) -> int:
-        """Pipeline one logical put per peer using alternating DMA events."""
-        channels = ctx.channels
+    def _register_chunked_kernel(
+        ctx: CcuContext,
+        num_chunks: int,
+        sync_on_start: bool,
+        sync_on_complete: bool = False,
+        num_channels: int = 1,
+    ) -> int:
+        """Pipeline one logical put per peer using alternating DMA events (and alternating UB channels if striped)."""
+        lanes = ctx.get_channel_lanes(num_channels)
+        chs0 = lanes[0]
+        n_peers = len(chs0)
 
         def _build(b: CcuProgramBuilder):
-            args = b.args(4 + 2 * len(channels))
+            args = b.args(4 + 2 * n_peers)
             ctrl, src_base, src_token, ready = args[:4]
             events = (b.event(), b.event())
             offset, ptr, epoch = b.var(), b.var(), b.var()
@@ -356,15 +456,13 @@ class CcuPipelinedMailbox:
                 b.assign_imm(zero, 0)
             b.spin_wait_l2_flag(ctrl)
             if sync_on_start:
-                b.barrier_all(channels, slot=CCU_NOTIFY_P2P_READY)
+                b.barrier_all(chs0, slot=CCU_NOTIFY_P2P_READY)
             b.assign_imm(offset, _READY_SRC_BASE_WORD * 8)
             b.add(ctrl, offset, dst_var=ptr)
             b.load_gm(ptr, epoch)
 
-            # Read the descriptor exactly once. Clear both lengths so an
-            # omitted put on the next use of this stage cannot replay data.
             routes = []
-            for i in range(len(channels)):
+            for i in range(n_peers):
                 dst_base, dst_token = args[4 + 2 * i:6 + 2 * i]
                 sp, dp, step, tail = b.block_vars(4)
                 b.assign_imm(offset, (_DESC_BASE_WORD + i * _DESC_STRIDE_WORDS) * 8)
@@ -378,29 +476,27 @@ class CcuPipelinedMailbox:
                 routes.append((b.local_addr(src_token), b.remote_addr(dst_token), sp, dp, step, tail))
 
             for tick in range(num_chunks + 1):
-                # Queue k+1 before waiting for k. Each event only needs one bit
-                # per peer, regardless of how many chunks a transfer contains.
                 if tick < num_chunks:
+                    tick_chs = lanes[tick % num_channels]
                     for i, (local, remote, sp, dp, step, tail) in enumerate(routes):
                         length = tail if tick == num_chunks - 1 else step
                         with b.if_block(length, 0, CCU_COND_NE, f"chunk_put_{tick}_{i}"):
                             b.set_addr(local, sp)
                             b.set_addr(remote, dp)
-                            b.write_mem(channels[i], remote, local, length, events[tick % 2], i)
+                            b.write_mem(tick_chs[i], remote, local, length, events[tick % 2], i)
                             if tick + 1 < num_chunks:
                                 b.add(sp, step, dst_var=sp)
                                 b.add(dp, step, dst_var=dp)
                 if tick:
                     chunk = tick - 1
+                    chunk_chs = lanes[chunk % num_channels]
                     for i, (_, _, _, _, step, tail) in enumerate(routes):
                         length = tail if chunk == num_chunks - 1 else step
                         with b.if_block(length, 0, CCU_COND_NE, f"chunk_ack_{chunk}_{i}"):
                             b.wait_event(events[chunk % 2], 1 << i)
-                    # All ranks participate even for zero-length transfers.
-                    # The final exchange also provides the completion barrier.
-                    for channel in channels:
+                    for channel in chunk_chs:
                         b.notify_record(channel, CCU_NOTIFY_DONE, 1 << chunk)
-                    for channel in channels:
+                    for channel in chunk_chs:
                         b.notify_wait(channel, CCU_NOTIFY_DONE, 1 << chunk)
                     b.assign_imm(offset, chunk * _READY_STRIDE_WORDS * 8)
                     b.add(ready, offset, dst_var=ptr)
