@@ -14,11 +14,11 @@ import torch.distributed as dist
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
+import triton.language.extra.ccu as ccu
+from triton.language.extra.ccu import READY_STRIDE, CcuContext, CcuPipelinedMailbox, plan_chunk_rows
 from triton.runtime import driver
 
 import triton_dist.language as dl
-from triton_dist.ccu import READY_STRIDE, CcuContext, CcuPipelinedMailbox, plan_chunk_rows
-from triton_dist.language.extra.ascend import libccu_device as ccu
 
 D = 128
 

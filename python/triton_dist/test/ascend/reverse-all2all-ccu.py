@@ -50,7 +50,7 @@ def run_case(tut, rank, world_size, S, H, num_chunks):
 
 
 def run_ccu(seq_lens, heads, num_chunks):
-    from triton_dist.ccu import CcuContext
+    from triton.language.extra.ccu import CcuContext
 
     tut = load_tutorial("reverse-all2all-ccu")
     rank, world_size = dist.get_rank(), dist.get_world_size()

@@ -14,7 +14,7 @@ import torch.distributed as dist
 import torch_npu  # noqa: F401
 
 from prof import check_all_ranks_close, load_tutorial, prof, prof_report, run_options, select_cases
-from triton_dist.ccu import CcuContext
+from triton.language.extra.ccu import CcuContext
 
 
 def main():

@@ -14,12 +14,12 @@ import torch
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
+import triton.language.extra.ccu as ccu
 from triton.language.extra.cann.extension import sync_block_all
+from triton.language.extra.ccu import READY_STRIDE, CcuContext, CcuPipelinedMailbox, compute_ready_base_word
 from triton.runtime import driver
 
 import triton_dist.language as dl
-from triton_dist.ccu import READY_STRIDE, CcuContext, CcuPipelinedMailbox, compute_ready_base_word
-from triton_dist.language.extra.ascend import libccu_device as ccu
 
 MAX_WRITE_BYTES = tl.constexpr(256 * 1024 * 1024)
 

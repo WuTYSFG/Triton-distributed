@@ -26,7 +26,7 @@ from prof import (
     run_options,
     select_cases,
 )
-from triton_dist.ccu import CcuContext
+from triton.language.extra.ccu import CcuContext
 
 WARMUP, ITERS = _resolve_counts(
     int(os.environ.get("MOE_PROFILE_WARMUP", "5")),
