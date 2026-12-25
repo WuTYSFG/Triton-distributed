@@ -49,14 +49,20 @@ def run_case(tut, rank, world_size, S, H, num_chunks):
     check_all_ranks_close(C_local, C_golden, rtol=5e-3, atol=5e-3, context=f"S={S}, H={H}")
 
 
-def run_ccu(seq_lens, heads, num_chunks):
+def run_ccu(num_chunks):
     from triton.language.extra.ccu import CcuContext
 
     tut = load_tutorial("reverse-all2all-ccu")
     rank, world_size = dist.get_rank(), dist.get_world_size()
-    # The UDMA performance sweep adds nine long sequences to the tutorial cases.
-    S_ranges = seq_lens or (tut.S_RANGES + list(range(131064, 131073)))
-    H_list = heads or tut.H_LIST
+
+    S_ranges = (
+        list(range(2040, 2049))  # 2040 to 2048 (9 values)
+        + list(range(4088, 4097))  # 4088 to 4096 (9 values)
+        + list(range(8184, 8193))  # 8184 to 8192 (9 values)
+        + list(range(32760, 32769))  # 32760 to 32769 (9 values)
+        + list(range(131064, 131073))  # 131064 to 131073 (9 values)
+    )
+    H_list = [3, 6, 8, 12, 16, 24, 28, 32, 40, 48, 56]
     if rank == 0:
         print(
             f"CONFIG engine=reverse-a2a-ccu-event ranks={world_size} "
@@ -79,8 +85,6 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--seq-lens", type=int, nargs="+")
-    parser.add_argument("--heads", type=int, nargs="+")
     parser.add_argument("--num-chunks", type=int, choices=range(1, 9))
     parser.add_argument(
         "--backend",
@@ -89,8 +93,7 @@ def main():
     )
     args, remaining = parser.parse_known_args()
     run_options(remaining, strict=True)
-    if any(x < 1 for x in (args.seq_lens or []) + (args.heads or [])):
-        parser.error("S and H must be positive")
+
     if args.num_chunks is not None and args.backend in ("udma", "mte"):
         parser.error("--num-chunks requires CCU")
 
@@ -107,11 +110,11 @@ def main():
         print(f"[INFO] Rank {local_rank} of {world_size} initialized")
         dist.barrier()
         if args.backend is None:
-            run_ccu(args.seq_lens, args.heads, args.num_chunks)
+            run_ccu(args.num_chunks)
         else:
             import reverse_all2all_compare
 
-            reverse_all2all_compare.run(args.backend, args.seq_lens, args.heads, args.num_chunks)
+            reverse_all2all_compare.run(args.backend, args.num_chunks)
         if dist.get_rank() == 0:
             print(f"[INFO] Perf run passed successfully for {world_size} ranks!")
     finally:
